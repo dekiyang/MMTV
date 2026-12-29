@@ -112,7 +112,7 @@ async function sha256(message) {
 function showPasswordModal() {
     const passwordModal = document.getElementById('passwordModal');
     if (passwordModal) {
-        // 防止出现豆瓣区域滚动条（player.html 没有豆瓣区域与取消按钮，需容错）
+        // 防止出现豆瓣区域滚动条（播放器页没有豆瓣区域与取消按钮，需判空）
         const doubanArea = document.getElementById('doubanArea');
         if (doubanArea) doubanArea.classList.add('hidden');
         const cancelBtn = document.getElementById('passwordCancelBtn');
@@ -176,7 +176,7 @@ function hidePasswordModal() {
 
         passwordModal.style.display = 'none';
 
-        // 如果启用豆瓣区域则显示豆瓣区域（player.html 没有豆瓣区域，需容错）
+        // 如果启用豆瓣区域则显示豆瓣区域（播放器页没有豆瓣区域，需判空）
         const doubanArea = document.getElementById('doubanArea');
         if (localStorage.getItem('doubanEnabled') === 'true' && doubanArea) {
             doubanArea.classList.remove('hidden');
