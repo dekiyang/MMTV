@@ -1,5 +1,5 @@
 // 全局变量
-let selectedAPIs = JSON.parse(localStorage.getItem('selectedAPIs') || '["tyyszy","dyttzy", "bfzy", "ruyi"]'); // 默认选中资源
+let selectedAPIs = JSON.parse(localStorage.getItem('selectedAPIs') || '["zy360","dyttzy", "bfzy", "ruyi"]'); // 默认选中资源（tyyszy 已不支持搜索，改用 zy360）
 let customAPIs = JSON.parse(localStorage.getItem('customAPIs') || '[]'); // 存储自定义API列表
 
 // 添加当前播放的集数索引
@@ -13,6 +13,12 @@ let episodesReversed = false;
 
 // 页面初始化
 document.addEventListener('DOMContentLoaded', function () {
+    // 旧默认源 tyyszy 固定返回“暂不支持搜索”，把已保存的选择迁移到搜索可用的 zy360
+    if (Array.isArray(selectedAPIs) && selectedAPIs.includes('tyyszy')) {
+        selectedAPIs = selectedAPIs.map(id => id === 'tyyszy' ? 'zy360' : id);
+        localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
+    }
+
     // 初始化API复选框
     initAPICheckboxes();
 
@@ -28,7 +34,7 @@ document.addEventListener('DOMContentLoaded', function () {
     // 设置默认API选择（如果是第一次加载）
     if (!localStorage.getItem('hasInitializedDefaults')) {
         // 默认选中资源
-        selectedAPIs = ["tyyszy", "bfzy", "dyttzy", "ruyi"];
+        selectedAPIs = ["zy360", "bfzy", "dyttzy", "ruyi"];
         localStorage.setItem('selectedAPIs', JSON.stringify(selectedAPIs));
 
         // 默认选中过滤开关
