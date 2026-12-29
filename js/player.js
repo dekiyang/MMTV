@@ -229,7 +229,7 @@ function initializePageContent() {
     }
 
     // 设置页面标题
-    document.title = currentVideoTitle + ' - LibreTV播放器';
+    document.title = currentVideoTitle + ' - MMTV播放器';
     document.getElementById('videoTitle').textContent = currentVideoTitle;
 
     // 初始化播放器
@@ -2033,7 +2033,7 @@ function applySourceSwitch({ sourceKey, vodId, title, episodes, index, position 
     newUrl.searchParams.delete('episodes');
     window.history.replaceState({}, '', newUrl.toString());
 
-    document.title = currentVideoTitle + ' - LibreTV播放器';
+    document.title = currentVideoTitle + ' - MMTV播放器';
     const titleElement = document.getElementById('videoTitle');
     if (titleElement) titleElement.textContent = currentVideoTitle;
 
