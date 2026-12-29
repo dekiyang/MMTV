@@ -671,12 +671,12 @@ async function search() {
             }
         });
 
-        // 采集源会返回大量仅模糊命中的条目（例如只命中关键词里的一个字）。
-        // 先按标题/副标题是否命中关键词分组，再沿用名称、来源排序，
+        // 采集源会返回仅模糊命中的条目（例如只命中关键词里的一个字）。
+        // 按归一化后的标题/副标题是否命中关键词分组，命中项在前，组内沿用名称、来源排序，
         // 保证真正相关的结果排在前面，而不是被字母序里的无关条目顶掉。
-        const keyword = query.toLowerCase();
+        const keyword = normalizeSearchText(query);
         const relevanceRank = (item) =>
-            `${item.vod_name || ''}${item.vod_sub || ''}`.toLowerCase().includes(keyword) ? 0 : 1;
+            normalizeSearchText(`${item.vod_name || ''}${item.vod_sub || ''}`).includes(keyword) ? 0 : 1;
         allResults.sort((a, b) => {
             const relevanceCompare = relevanceRank(a) - relevanceRank(b);
             if (relevanceCompare !== 0) return relevanceCompare;

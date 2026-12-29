@@ -1,3 +1,9 @@
+// 搜索关键词/标题归一化：忽略大小写与空白（含全角空格）差异。
+// 本文件的命中过滤与 app.js 的相关性排序共用这一份实现。
+function normalizeSearchText(text) {
+    return String(text || '').toLowerCase().replace(/\s+/g, '');
+}
+
 async function searchByAPIAndKeyWord(apiId, query) {
     try {
         let apiUrl, apiName, apiBaseUrl;
@@ -45,8 +51,20 @@ async function searchByAPIAndKeyWord(apiId, query) {
             return [];
         }
         
-        // 处理第一页结果
-        const results = data.list.map(item => ({
+        // 关键词与标题都做「小写 + 去空白」归一化后再比对
+        const keyword = normalizeSearchText(query);
+        const isRelevant = (item) =>
+            normalizeSearchText(`${item.vod_name || ''}${item.vod_sub || ''}`).includes(keyword);
+
+        // 处理第一页结果：同样只保留命中关键词的条目。
+        // 采集源（如暴风资源）第一页也会用模糊匹配塞入只沾边的条目，不能原样放行。
+        const firstPageMatches = data.list.filter(isRelevant);
+        // 第一页就没有命中项，说明该源对本次关键词没有有效结果，继续翻页只会更偏
+        if (firstPageMatches.length === 0) {
+            return [];
+        }
+
+        const results = firstPageMatches.map(item => ({
             ...item,
             source_name: apiName,
             source_code: apiId,
@@ -62,10 +80,6 @@ async function searchByAPIAndKeyWord(apiId, query) {
         // （例如暴风资源对任意关键词都返回 pagecount=50 / total=1000）。
         // 因此逐页抓取时只保留仍命中关键词的条目，某页完全不命中就停止翻页：
         // 既不让无关结果涌入，也避免为纯噪声页额外发起几十次请求。
-        const keyword = String(query).toLowerCase();
-        const isRelevant = (item) =>
-            `${item.vod_name || ''}${item.vod_sub || ''}`.toLowerCase().includes(keyword);
-
         for (let page = 2; page <= pagesToFetch + 1; page++) {
             // 构建分页URL
             const pageUrl = apiBaseUrl + API_CONFIG.search.pagePath
