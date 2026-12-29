@@ -1,0 +1,6 @@
+# Cloudflare Pages 重写规则
+# /s=关键词 是站内搜索深链接，需回落到首页 index.html 由前端解析 location.pathname。
+# 缺少此文件时，真实 Cloudflare Pages 对 /s=xxx 会返回 404。
+# 注意目标写成 `/` 而不是 `/index.html`：Pages 会把 /index.html 规范化为 /，
+# 写成 /index.html 在 `wrangler pages dev` 下会变成 308 跳到 /，丢掉搜索关键词。
+/s=*  /  200
