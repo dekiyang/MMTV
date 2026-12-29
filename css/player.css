@@ -234,6 +234,24 @@ div.player-loading-text {
     display: flex;
     align-items: center;
     justify-content: center;
+    gap: 12px;
+}
+
+/* 续播提示里的「从头播放」：沿用深色按钮风格 */
+.hint-action {
+    background: #222;
+    border: 1px solid #333;
+    color: #fff;
+    font-size: 13px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background-color 0.2s;
+    white-space: nowrap;
+}
+
+.hint-action:hover {
+    background: #333;
 }
 
 .switch {

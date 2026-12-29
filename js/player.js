@@ -92,6 +92,9 @@ let adFilteringEnabled = true; // 默认开启广告过滤
 let progressSaveInterval = null; // 定期保存进度的计时器
 let currentVideoUrl = ''; // 记录当前实际的视频URL
 let pendingSeekPosition = 0; // 换源后待恢复的播放位置（秒）
+// 播放偏好（音量 / 静音 / 倍速）：跨影片、跨集数沿用，与按集保存的进度分开存
+const PLAYBACK_PREFS_KEY = 'playerPlaybackPrefs';
+let playbackPrefsSaveTimer = null;
 // 记住「上次成功播放」的来源：{ [视频标题]: { source, vodId, ts } }
 const LAST_GOOD_SOURCE_KEY = 'lastGoodPlaybackSource';
 const LAST_GOOD_SOURCE_MAX = 50;
@@ -425,6 +428,57 @@ async function resolvePlaybackUrl(videoUrl) {
     }
 }
 
+// 读取播放偏好；脏数据/越界值一律忽略，回落到默认值。
+// 音量不在这里存：Artplayer 自带 artplayer_settings 记忆音量，避免重复实现。
+function getPlaybackPrefs() {
+    let prefs = {};
+    try {
+        prefs = JSON.parse(localStorage.getItem(PLAYBACK_PREFS_KEY) || '{}') || {};
+    } catch (e) {
+        prefs = {};
+    }
+    const playbackRate = Number(prefs.playbackRate);
+    return {
+        muted: prefs.muted === true,
+        playbackRate: Number.isFinite(playbackRate) && playbackRate >= 0.5 && playbackRate <= 3 ? playbackRate : 1
+    };
+}
+
+// 保存静音 / 倍速：音量拖拽与倍速切换都会连续触发事件，这里做一次合并写入
+function savePlaybackPrefs(partial) {
+    if (playbackPrefsSaveTimer) {
+        clearTimeout(playbackPrefsSaveTimer);
+    }
+    playbackPrefsSaveTimer = setTimeout(() => {
+        playbackPrefsSaveTimer = null;
+        try {
+            const merged = { ...getPlaybackPrefs(), ...partial };
+            localStorage.setItem(PLAYBACK_PREFS_KEY, JSON.stringify(merged));
+        } catch (e) {
+        }
+    }, 250);
+}
+
+// 播放器就绪后恢复最近一次的静音状态与倍速，并持续记录变化
+function setupPlaybackPrefsPersistence(instance) {
+    const video = instance.video;
+    if (!video) return;
+
+    const { muted, playbackRate } = getPlaybackPrefs();
+    instance.muted = muted;
+    // 倍速只能通过实例的 setter 设置（option 里的 playbackRate 是「是否显示倍速面板」）
+    if (playbackRate !== 1) {
+        instance.playbackRate = playbackRate;
+    }
+
+    const persist = () => savePlaybackPrefs({
+        muted: instance.muted,
+        playbackRate: video.playbackRate
+    });
+    video.addEventListener('volumechange', persist);
+    video.addEventListener('ratechange', persist);
+}
+
 // 初始化播放器
 async function initPlayer(videoUrl) {
     if (!videoUrl) {
@@ -492,6 +546,7 @@ async function initPlayer(videoUrl) {
     };
 
     // Create new ArtPlayer instance
+    const playbackPrefs = getPlaybackPrefs();
     art = new Artplayer({
         container: '#player',
         url: playbackUrl,
@@ -499,7 +554,7 @@ async function initPlayer(videoUrl) {
         title: videoTitle,
         volume: 0.8,
         isLive: false,
-        muted: false,
+        muted: playbackPrefs.muted,
         autoplay: true,
         pip: true,
         autoSize: false,
@@ -690,6 +745,7 @@ async function initPlayer(videoUrl) {
     // 实际起作用的是 artplayer 默认行为，它支持自动隐藏工具栏
     // 但有一个 bug： 在副屏全屏时，鼠标移出副屏后不会自动隐藏工具栏
     // 下面进一并重构和修复：
+    const playerInstance = art;
     let hideTimer;
 
     // 隐藏控制栏
@@ -739,6 +795,8 @@ async function initPlayer(videoUrl) {
     // 播放器加载完成后初始隐藏工具栏
     art.on('ready', () => {
         hideControls();
+        // 恢复并持续记录音量 / 静音 / 倍速
+        setupPlaybackPrefsPersistence(playerInstance);
     });
 
     // 全屏 Web 模式处理
@@ -1310,16 +1368,20 @@ function saveToHistory() {
     }
 }
 
-// 显示恢复位置提示
+// 显示恢复位置提示（附带「从头播放」，避免用户被迫从上次位置开始）
 function showPositionRestoreHint(position) {
     if (!position || position < 10) return;
+
+    // 换集/换源可能连续触发，同一时刻只保留一个提示
+    document.querySelectorAll('.position-restore-hint').forEach((el) => el.remove());
 
     // 创建提示元素
     const hint = document.createElement('div');
     hint.className = 'position-restore-hint';
     hint.innerHTML = `
         <div class="hint-content">
-            已从 ${formatTime(position)} 继续播放
+            <span>已从 ${formatTime(position)} 继续播放</span>
+            <button type="button" class="hint-action">从头播放</button>
         </div>
     `;
 
@@ -1331,15 +1393,31 @@ function showPositionRestoreHint(position) {
         return; // Exit if container not found
     }
 
+    let removeTimer = null;
+    function dismiss() {
+        if (removeTimer) clearTimeout(removeTimer);
+        hint.classList.remove('show');
+        setTimeout(() => hint.remove(), 300);
+    }
+
+    // 从头播放：清掉该集的进度记录，避免下次又跳回原位置
+    hint.querySelector('.hint-action').addEventListener('click', () => {
+        if (art) {
+            art.currentTime = 0;
+        }
+        clearVideoProgress();
+        dismiss();
+    });
+
     // 显示提示
     setTimeout(() => {
         hint.classList.add('show');
 
-        // 3秒后隐藏
-        setTimeout(() => {
+        // 留出点击「从头播放」的时间，再自动隐藏
+        removeTimer = setTimeout(() => {
             hint.classList.remove('show');
             setTimeout(() => hint.remove(), 300);
-        }, 3000);
+        }, 6000);
     }, 100);
 }
 
