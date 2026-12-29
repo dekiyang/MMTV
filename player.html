@@ -77,6 +77,11 @@
                     <div id="error-message">视频加载失败</div>
                     <div class="error-message-sub">请尝试其他视频源或稍后重试</div>
                 </div>
+                <!-- 播放中的缓冲提示：与首屏加载遮罩区分，避免整屏挡住画面 -->
+                <div class="buffering-indicator" id="bufferingIndicator" aria-hidden="true">
+                    <div class="buffering-spinner"></div>
+                    <span id="bufferingText">缓冲中…</span>
+                </div>
             </div>
         </div>
 

@@ -172,7 +172,7 @@ function initializePageContent() {
                 // 替换当前URL
                 window.history.replaceState({}, '', url);
             } else {
-                showError('历史记录链接无效，请返回首页重新访问');
+                showError('历史记录链接无效，请返回首页重新访问', { retry: false, sub: '链接里的视频地址已丢失，回首页重新搜索即可' });
             }
         } catch (e) {
         }
@@ -243,7 +243,7 @@ function initializePageContent() {
     if (videoUrl) {
         initPlayer(videoUrl);
     } else {
-        showError('无效的视频链接');
+        showError('无效的视频链接', { retry: false, sub: '请返回首页重新选择要播放的影片' });
     }
 
     // 渲染源信息
@@ -515,6 +515,7 @@ async function initPlayer(videoUrl) {
         art.destroy();
         art = null;
     }
+    hideBuffering();
 
     // 配置HLS.js选项
     // 调优原则：先起播，再升档。起始清晰度交给 ABR（startLevel: -1），
@@ -655,6 +656,8 @@ async function initPlayer(videoUrl) {
                     playbackStarted = true;
                     document.getElementById('player-loading').style.display = 'none';
                     document.getElementById('error').style.display = 'none';
+                    // 成功出画面：清掉上一次失败留下的重试按钮
+                    clearErrorActions();
                     // 真正播出画面后，把这个来源记为「上次成功来源」
                     rememberGoodSource(getCurrentSourceKey(), getCurrentVodId());
                 });
@@ -817,6 +820,8 @@ async function initPlayer(videoUrl) {
         setupPlaybackPrefsPersistence(playerInstance);
         // 播放器重建后恢复手势调过的画面亮度
         applyPlayerBrightness(playerBrightness);
+        // 播放中的缓冲提示
+        setupBufferingIndicator(playerInstance);
     });
 
     // 全屏 Web 模式处理
@@ -901,7 +906,11 @@ async function initPlayer(videoUrl) {
             return;
         }
 
-        showError('视频播放失败: ' + (error.message || '未知错误'));
+        // 按 MediaError.code 分级：2=网络，3=解码，4=格式/来源不支持
+        const mediaErrorCode = art.video && art.video.error ? art.video.error.code : 0;
+        const errorType = mediaErrorCode === 2 ? 'network' : (mediaErrorCode === 3 || mediaErrorCode === 4 ? 'decode' : 'unknown');
+        console.error('播放器错误:', mediaErrorCode, error && error.message);
+        showError(null, { type: errorType });
     });
 
     // 添加移动端长按三倍速播放功能
@@ -1024,18 +1033,66 @@ function filterAdsFromM3U8(m3u8Content, strictMode = false) {
 }
 
 
+// 分级错误文案：不同失败原因给出不同指引，而不是统一一句「加载失败」
+const PLAYBACK_ERROR_TEXT = {
+    network: { message: '网络连接失败，拉不到视频数据', sub: '多为网络波动或来源暂时不可用，可重试或换源' },
+    timeout: { message: '加载超时，来源响应太慢', sub: '稍后重试当前源，或换一个更快的来源' },
+    decode: { message: '视频解码失败，当前格式可能不受支持', sub: '可换源重试，或换用其它浏览器' },
+    nosource: { message: '当前来源没有可播放的地址', sub: '请换源后重试' },
+    unknown: { message: '视频加载失败', sub: '请尝试其他视频源或稍后重试' }
+};
+
+// 错误层的操作按钮统一带这个 class，重新展示错误时先清掉旧的，避免按钮堆叠
+function clearErrorActions() {
+    const errorEl = document.getElementById('error');
+    if (!errorEl) return;
+    errorEl.querySelectorAll('.error-action-btn').forEach((btn) => btn.remove());
+}
+
+// 重试当前来源：保留播放位置重建播放器（不刷新页面、不换源）
+function retryCurrentPlayback() {
+    if (!currentVideoUrl) return;
+    const position = getCurrentPlaybackPosition();
+    const errorEl = document.getElementById('error');
+    if (errorEl) errorEl.style.display = 'none';
+    clearErrorActions();
+    // 手动重试视为一次新的播放尝试，清空自动换源的「已试过」记录
+    resetPlaybackRecovery();
+    pendingSeekPosition = position;
+    showPlayerLoading('正在重试当前来源...');
+    initPlayer(currentVideoUrl);
+}
+
 // 显示错误
-function showError(message) {
+// message 可直接给文案；也可只给 options.type，由分级文案表决定标题与副标题
+function showError(message, options = {}) {
     // 在视频已经播放的情况下不显示错误
     if (art && art.video && art.video.currentTime > 1) {
         return;
     }
+    const preset = options.type ? PLAYBACK_ERROR_TEXT[options.type] : null;
     const loadingEl = document.getElementById('player-loading');
     if (loadingEl) loadingEl.style.display = 'none';
+    hideBuffering();
     const errorEl = document.getElementById('error');
     if (errorEl) errorEl.style.display = 'flex';
     const errorMsgEl = document.getElementById('error-message');
-    if (errorMsgEl) errorMsgEl.textContent = message;
+    if (errorMsgEl) errorMsgEl.textContent = message || (preset && preset.message) || PLAYBACK_ERROR_TEXT.unknown.message;
+    const errorSubEl = errorEl && errorEl.querySelector('.error-message-sub');
+    if (errorSubEl) {
+        errorSubEl.textContent = options.sub || (preset && preset.sub) || PLAYBACK_ERROR_TEXT.unknown.sub;
+    }
+
+    clearErrorActions();
+    // 默认给「重试当前源」，调用方可以用 retry: false 关掉（例如链接本身无效）
+    if (options.retry !== false) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.textContent = '重试当前源';
+        retryBtn.className = 'error-action-btn mt-2 px-4 py-2 bg-[#222] hover:bg-[#333] border border-[#333] text-white rounded-lg transition-colors';
+        retryBtn.onclick = retryCurrentPlayback;
+        errorEl.appendChild(retryBtn);
+    }
 }
 
 // 更新集数信息
@@ -1969,7 +2026,7 @@ function showFallbackSwitchButton() {
     button.id = 'fallbackSwitchBtn';
     button.type = 'button';
     button.textContent = '换源重试';
-    button.className = 'mt-4 px-4 py-2 bg-[#222] hover:bg-[#333] border border-[#333] text-white rounded-lg transition-colors';
+    button.className = 'error-action-btn mt-2 px-4 py-2 bg-[#222] hover:bg-[#333] border border-[#333] text-white rounded-lg transition-colors';
     button.onclick = function () {
         button.remove();
         showSwitchResourceModal();
@@ -1989,7 +2046,10 @@ async function handlePlaybackFailure(reason) {
 
     if (autoFallbackAttempts >= MAX_AUTO_FALLBACK) {
         showToast('自动换源未成功，请手动选择其它来源', 'error');
-        showError('当前来源播放失败，请换源重试');
+        showError(null, {
+            type: getErrorTypeFromReason(reason),
+            sub: `已自动尝试其它来源未成功（${reason}），可重试当前源或手动换源`
+        });
         showFallbackSwitchButton();
         return;
     }
@@ -2000,7 +2060,10 @@ async function handlePlaybackFailure(reason) {
         const next = await findNextPlayableSource();
         if (!next) {
             showToast('没有其它可用来源，请手动换源', 'error');
-            showError('当前来源播放失败，请换源重试');
+            showError(null, {
+                type: getErrorTypeFromReason(reason),
+                sub: `没有找到可用的其它来源（${reason}），可重试当前源或手动换源`
+            });
             showFallbackSwitchButton();
             return;
         }
@@ -2009,11 +2072,20 @@ async function handlePlaybackFailure(reason) {
     } catch (error) {
         console.error('自动换源失败:', error);
         showToast('自动换源失败，请手动选择其它来源', 'error');
-        showError('当前来源播放失败，请换源重试');
+        showError(null, { type: 'unknown', sub: '自动换源失败，可重试当前源或手动换源' });
         showFallbackSwitchButton();
     } finally {
         autoFallbackInProgress = false;
     }
+}
+
+// 失败原因 -> 错误文案分级
+function getErrorTypeFromReason(reason) {
+    if (!reason) return 'unknown';
+    if (reason.includes('网络')) return 'network';
+    if (reason.includes('解码') || reason.includes('格式')) return 'decode';
+    if (reason.includes('超时')) return 'timeout';
+    return 'unknown';
 }
 
 function renderResourceInfoBar() {
@@ -2244,6 +2316,52 @@ function showPlayerLoading(text = '正在加载视频...') {
         <div class="loading-spinner"></div>
         <div>${text}</div>
     `;
+}
+
+// =================================
+// ========= 缓冲提示 ==============
+// =================================
+let bufferingTimer = null;
+
+// 显示缓冲中：宽限 400ms 再显示，避免轻微卡顿闪一下
+function scheduleBuffering(text) {
+    if (bufferingTimer) return;
+    bufferingTimer = setTimeout(() => {
+        bufferingTimer = null;
+        const indicator = document.getElementById('bufferingIndicator');
+        const textEl = document.getElementById('bufferingText');
+        if (textEl) textEl.textContent = text;
+        if (indicator) indicator.classList.add('show');
+    }, 400);
+}
+
+function hideBuffering() {
+    if (bufferingTimer) {
+        clearTimeout(bufferingTimer);
+        bufferingTimer = null;
+    }
+    const indicator = document.getElementById('bufferingIndicator');
+    if (indicator) indicator.classList.remove('show');
+}
+
+// 首屏加载由整屏 loading 遮罩负责，这里只提示「已经出过画面之后」的缓冲
+function setupBufferingIndicator(instance) {
+    const video = instance.video;
+    if (!video) return;
+    const isPlaybackPhase = () => video.currentTime > 0.5 && !video.paused && !video.ended;
+
+    video.addEventListener('waiting', function () {
+        if (isPlaybackPhase()) scheduleBuffering('缓冲中…');
+    });
+    video.addEventListener('stalled', function () {
+        if (isPlaybackPhase()) scheduleBuffering('网络较慢，正在缓冲…');
+    });
+    video.addEventListener('seeking', function () {
+        if (isPlaybackPhase()) scheduleBuffering('正在跳转…');
+    });
+    ['playing', 'canplay', 'seeked', 'pause', 'ended'].forEach(function (eventName) {
+        video.addEventListener(eventName, hideBuffering);
+    });
 }
 
 // 原地应用新的来源：更新状态 / 地址栏 / 周边 UI，并重建播放器（不刷新页面）
