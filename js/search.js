@@ -58,65 +58,56 @@ async function searchByAPIAndKeyWord(apiId, query) {
         // 确定需要获取的额外页数 (最多获取maxPages页)
         const pagesToFetch = Math.min(pageCount - 1, API_CONFIG.search.maxPages - 1);
         
-        // 如果有额外页数，获取更多页的结果
-        if (pagesToFetch > 0) {
-            const additionalPagePromises = [];
-            
-            for (let page = 2; page <= pagesToFetch + 1; page++) {
-                // 构建分页URL
-                const pageUrl = apiBaseUrl + API_CONFIG.search.pagePath
-                    .replace('{query}', encodeURIComponent(query))
-                    .replace('{page}', page);
-                
-                // 创建获取额外页的Promise
-                const pagePromise = (async () => {
-                    try {
-                        const pageController = new AbortController();
-                        const pageTimeoutId = setTimeout(() => pageController.abort(), 15000);
-                        
-                        // 添加鉴权参数到代理URL
-                        const proxiedPageUrl = await window.ProxyAuth?.addAuthToProxyUrl ? 
-                            await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(pageUrl)) :
-                            PROXY_URL + encodeURIComponent(pageUrl);
-                        
-                        const pageResponse = await fetch(proxiedPageUrl, {
-                            headers: API_CONFIG.search.headers,
-                            signal: pageController.signal
-                        });
-                        
-                        clearTimeout(pageTimeoutId);
-                        
-                        if (!pageResponse.ok) return [];
-                        
-                        const pageData = await pageResponse.json();
-                        
-                        if (!pageData || !pageData.list || !Array.isArray(pageData.list)) return [];
-                        
-                        // 处理当前页结果
-                        return pageData.list.map(item => ({
-                            ...item,
-                            source_name: apiName,
-                            source_code: apiId,
-                            api_url: apiId.startsWith('custom_') ? getCustomApiInfo(apiId.replace('custom_', ''))?.url : undefined
-                        }));
-                    } catch (error) {
-                        console.warn(`API ${apiId} 第${page}页搜索失败:`, error);
-                        return [];
-                    }
-                })();
-                
-                additionalPagePromises.push(pagePromise);
+        // 采集源的搜索多为标题模糊匹配，翻页后常退化成“只命中关键词里的一个字”的海量无关数据
+        // （例如暴风资源对任意关键词都返回 pagecount=50 / total=1000）。
+        // 因此逐页抓取时只保留仍命中关键词的条目，某页完全不命中就停止翻页：
+        // 既不让无关结果涌入，也避免为纯噪声页额外发起几十次请求。
+        const keyword = String(query).toLowerCase();
+        const isRelevant = (item) =>
+            `${item.vod_name || ''}${item.vod_sub || ''}`.toLowerCase().includes(keyword);
+
+        for (let page = 2; page <= pagesToFetch + 1; page++) {
+            // 构建分页URL
+            const pageUrl = apiBaseUrl + API_CONFIG.search.pagePath
+                .replace('{query}', encodeURIComponent(query))
+                .replace('{page}', page);
+
+            try {
+                const pageController = new AbortController();
+                const pageTimeoutId = setTimeout(() => pageController.abort(), 15000);
+
+                // 添加鉴权参数到代理URL
+                const proxiedPageUrl = window.ProxyAuth?.addAuthToProxyUrl ?
+                    await window.ProxyAuth.addAuthToProxyUrl(PROXY_URL + encodeURIComponent(pageUrl)) :
+                    PROXY_URL + encodeURIComponent(pageUrl);
+
+                const pageResponse = await fetch(proxiedPageUrl, {
+                    headers: API_CONFIG.search.headers,
+                    signal: pageController.signal
+                });
+
+                clearTimeout(pageTimeoutId);
+
+                if (!pageResponse.ok) break;
+
+                const pageData = await pageResponse.json();
+
+                if (!pageData || !pageData.list || !Array.isArray(pageData.list)) break;
+
+                const matched = pageData.list.filter(isRelevant);
+                // 该页已无命中关键词的结果，继续翻页只会得到更多无关条目
+                if (matched.length === 0) break;
+
+                results.push(...matched.map(item => ({
+                    ...item,
+                    source_name: apiName,
+                    source_code: apiId,
+                    api_url: apiId.startsWith('custom_') ? getCustomApiInfo(apiId.replace('custom_', ''))?.url : undefined
+                })));
+            } catch (error) {
+                console.warn(`API ${apiId} 第${page}页搜索失败:`, error);
+                break;
             }
-            
-            // 等待所有额外页的结果
-            const additionalResults = await Promise.all(additionalPagePromises);
-            
-            // 合并所有页的结果
-            additionalResults.forEach(pageResults => {
-                if (pageResults.length > 0) {
-                    results.push(...pageResults);
-                }
-            });
         }
         
         return results;
