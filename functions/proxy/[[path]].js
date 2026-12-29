@@ -4,7 +4,7 @@ import { sha256 } from '../../js/sha256.js'; // 全仓库唯一的 WebCrypto SHA
 import { validateProxyAuthParams } from '../../shared/proxy-auth.mjs';
 import { checkProxyTarget } from '../../shared/ssrf-guard.mjs';
 // m3u8 解析与重写与其他两端共用同一份核心实现
-import { isM3u8Content, shouldStreamUpstream, processM3u8Content } from '../../shared/hls-rewrite.mjs';
+import { isM3u8Content, shouldStreamUpstream, processM3u8Content, buildProxyAuthQuery } from '../../shared/hls-rewrite.mjs';
 
 // --- 配置 (现在从 Cloudflare 环境变量读取) ---
 // 在 Cloudflare Pages 设置 -> 函数 -> 环境变量绑定 中设置以下变量:
@@ -310,6 +310,8 @@ export async function onRequest(context) {
             log: logDebug,
             maxRecursion: MAX_RECURSION,
             fetchContent: (target) => fetchContentWithType(target),
+            // 重写后的子列表 / 分片 / KEY 必须自带鉴权，否则播放器请求会 401
+            authQuery: buildProxyAuthQuery(url.searchParams.get('auth')),
         };
 
         if (kvNamespace) {
