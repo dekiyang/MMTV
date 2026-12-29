@@ -5,7 +5,7 @@ import { URL } from 'url'; // Use Node.js built-in URL
 import { sha256 } from '../../js/sha256.js'; // 全仓库唯一的 WebCrypto SHA-256 实现
 import { validateProxyAuthParams } from '../../shared/proxy-auth.mjs';
 import { checkProxyTarget } from '../../shared/ssrf-guard.mjs';
-import { isM3u8Content, shouldStreamUpstream, processM3u8Content } from '../../shared/hls-rewrite.mjs';
+import { isM3u8Content, shouldStreamUpstream, processM3u8Content, buildProxyAuthQuery } from '../../shared/hls-rewrite.mjs';
 
 // --- Configuration (Read from Environment Variables) ---
 const DEBUG_ENABLED = process.env.DEBUG === 'true';
@@ -322,6 +322,8 @@ export const handler = async (event, context) => {
                 fetchContent: (url) => fetchContentWithType(url, {}),
                 log: logDebug,
                 maxRecursion: MAX_RECURSION,
+                // 重写后的子列表 / 分片 / KEY 必须自带鉴权，否则播放器请求会 401
+                authQuery: buildProxyAuthQuery((event.queryStringParameters || {}).auth),
             });
 
             logDebug(`Successfully processed M3U8 for ${targetUrl}`);

@@ -292,6 +292,14 @@ const PLATFORMS = [
     { name: 'Cloudflare Pages', call: callCloudflare },
 ];
 
+// 把重写后的 `/proxy/<编码目标>?query` 拆成「目标 URL + 查询串」，
+// 用于模拟播放器「完全按重写地址请求、不额外补鉴权」的真实链路。
+function splitProxyUrl(proxyUrl) {
+    const matched = /^\/proxy\/([^?]*)(?:\?(.*))?$/.exec(proxyUrl || '');
+    assert.ok(matched, `不是内部代理地址: ${proxyUrl}`);
+    return { target: decodeURIComponent(matched[1]), authQuery: matched[2] || '' };
+}
+
 // ==================== 1. 代理鉴权 ====================
 
 test('鉴权：合法哈希 + 新鲜时间戳通过', () => {
@@ -453,6 +461,29 @@ for (const platform of PLATFORMS) {
         const result = await platform.call(`${baseUrl}/raw.txt`);
         assert.equal(result.status, 200);
         assert.equal(result.body, 'RAW-UPSTREAM-CONTENT');
+    });
+
+    test(`${platform.name}：重写出的子列表 / 分片自带鉴权，按原地址请求不再 401`, async () => {
+        // 模拟播放器：只按代理返回的重写地址继续请求，不额外拼 auth/t
+        const master = await platform.call(`${baseUrl}/master.m3u8`);
+        const variantLine = master.body
+            .split('\n')
+            .map((line) => line.trim())
+            .find((line) => line.startsWith('/proxy/') && line.includes(encodeURIComponent(`${baseUrl}/v/high.m3u8`)));
+        const variantRef = splitProxyUrl(variantLine);
+        assert.match(variantRef.authQuery, /(^|&)auth=/, '子列表地址应携带 auth');
+        assert.ok(!/(^|&)t=/.test(variantRef.authQuery), '重写地址不应带会过期的 t');
+
+        const variant = await platform.call(variantRef.target, { authQuery: variantRef.authQuery });
+        assert.equal(variant.status, 200, '子列表按重写地址请求应直接通过鉴权');
+
+        const segmentLine = variant.body.split('\n').map((line) => line.trim()).find((line) => line.startsWith('/proxy/'));
+        const segmentRef = splitProxyUrl(segmentLine);
+        const segment = await platform.call(segmentRef.target, { authQuery: segmentRef.authQuery });
+        assert.equal(segment.status, 200, '分片按重写地址请求应直接通过鉴权');
+
+        const keyLine = variant.body.split('\n').find((line) => line.startsWith('#EXT-X-KEY'));
+        assert.ok(keyLine.includes('auth='), 'KEY 地址应携带 auth');
     });
 
     test(`${platform.name}：上游失败返回 500`, async () => {

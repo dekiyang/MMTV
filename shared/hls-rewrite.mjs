@@ -59,9 +59,23 @@ export function resolveUrl(baseUrl, relativeUrl) {
 }
 
 // 把目标地址重写为内部代理路径，三端一致（与 vercel.json / netlify.toml / CF 路由相同）
-export function rewriteUrlToProxy(targetUrl) {
+export function rewriteUrlToProxy(targetUrl, authQuery = '') {
     if (!targetUrl || typeof targetUrl !== 'string') return '';
-    return `/proxy/${encodeURIComponent(targetUrl)}`;
+    return `/proxy/${encodeURIComponent(targetUrl)}${authQuery}`;
+}
+
+// 重写出的子列表 / 分片 / KEY 地址必须自带鉴权，否则播放器按原样请求会 401。
+// 这里只带 auth（PASSWORD 的 SHA-256），不带 t：
+//   - t 的有效期是 10 分钟（shared/proxy-auth.mjs），而重写后的地址会被播放器
+//     在整个会话内反复复用（直播列表还会按固定 URL 定时刷新），带 t 会在 10 分钟后
+//     集体失效，原生 HLS / hls.js 不会帮忙刷新查询参数；
+//   - shared/proxy-auth.mjs 的 checkAuthToken 明确允许「无 t 时间戳」的请求，与改造前
+//     客户端鉴权行为一致；
+//   - auth 在单次部署内恒定，写入 KV / CDN 缓存也不会过期。
+// authHash 直接复用本次请求已通过校验的 auth 参数，服务端无需再做一次哈希计算。
+export function buildProxyAuthQuery(authHash) {
+    if (!authHash || typeof authHash !== 'string') return '';
+    return `?auth=${encodeURIComponent(authHash)}`;
 }
 
 export function isM3u8Content(content, contentType) {
@@ -93,16 +107,16 @@ function logSafe(message) {
     if (typeof console !== 'undefined') console.debug(`[hls] ${message}`);
 }
 
-function processUriAttributeLine(line, baseUrl, log, label) {
+function processUriAttributeLine(line, baseUrl, log, label, authQuery = '') {
     return line.replace(/URI="([^"]+)"/, (match, uri) => {
         const absoluteUri = resolveUrl(baseUrl, uri);
         log?.(`处理 ${label} URI: 原始='${uri}', 绝对='${absoluteUri}'`);
-        return `URI="${rewriteUrlToProxy(absoluteUri)}"`;
+        return `URI="${rewriteUrlToProxy(absoluteUri, authQuery)}"`;
     });
 }
 
 // 处理媒体播放列表（分片列表）
-export function processMediaPlaylist(url, content, { log } = {}) {
+export function processMediaPlaylist(url, content, { log, authQuery = '' } = {}) {
     const baseUrl = getBaseUrl(url);
     if (!baseUrl) {
         log?.(`无法确定媒体列表的 Base URL: ${url}，相对路径可能无法处理。`);
@@ -114,14 +128,14 @@ export function processMediaPlaylist(url, content, { log } = {}) {
         // 保留最后一个空行
         if (!line && i === lines.length - 1) { output.push(line); continue; }
         if (!line) continue; // 跳过中间空行
-        if (line.startsWith('#EXT-X-KEY')) { output.push(processUriAttributeLine(line, baseUrl, log, 'KEY')); continue; }
-        if (line.startsWith('#EXT-X-MAP')) { output.push(processUriAttributeLine(line, baseUrl, log, 'MAP')); continue; }
+        if (line.startsWith('#EXT-X-KEY')) { output.push(processUriAttributeLine(line, baseUrl, log, 'KEY', authQuery)); continue; }
+        if (line.startsWith('#EXT-X-MAP')) { output.push(processUriAttributeLine(line, baseUrl, log, 'MAP', authQuery)); continue; }
         if (line.startsWith('#EXTINF')) { output.push(line); continue; }
         // 处理 URL 行
         if (!line.startsWith('#')) {
             const absoluteUrl = resolveUrl(baseUrl, line);
             log?.(`重写媒体片段: 原始='${line}', 解析后='${absoluteUrl}'`);
-            output.push(rewriteUrlToProxy(absoluteUrl));
+            output.push(rewriteUrlToProxy(absoluteUrl, authQuery));
             continue;
         }
         // 保留其他 M3U8 标签
@@ -152,6 +166,7 @@ async function processMasterPlaylist(url, content, options = {}) {
         log,
         maxRecursion = 5,
         recursionDepth = 0,
+        authQuery = '',
         getCachedVariant,
         cacheVariant,
     } = options;
@@ -189,7 +204,7 @@ async function processMasterPlaylist(url, content, options = {}) {
         // 备用音轨 / 字幕 / I-frame 子列表：URI 属性同样指向子播放列表
         if (line.startsWith('#EXT-X-MEDIA:') || line.startsWith('#EXT-X-I-FRAME-STREAM-INF:')) {
             const label = line.startsWith('#EXT-X-MEDIA:') ? 'MEDIA' : 'I-FRAME';
-            output.push(processUriAttributeLine(line, baseUrl, log, label));
+            output.push(processUriAttributeLine(line, baseUrl, log, label, authQuery));
             continue;
         }
         // #EXT-X-STREAM-INF 等描述行原样保留（BANDWIDTH / RESOLUTION / CODECS / AUDIO 由播放器决策）
@@ -200,7 +215,7 @@ async function processMasterPlaylist(url, content, options = {}) {
         // 主列表里的裸 URI 行 = 子播放列表地址
         const absoluteUrl = resolveUrl(baseUrl, line);
         log?.(`重写子列表: 原始='${line}', 解析后='${absoluteUrl}'`);
-        output.push(rewriteUrlToProxy(absoluteUrl));
+        output.push(rewriteUrlToProxy(absoluteUrl, authQuery));
         variantCount++;
     }
 
