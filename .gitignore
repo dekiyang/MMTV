@@ -23,3 +23,8 @@ coverage
 *.sln
 *.sw?
 .env
+
+# Cloudflare Wrangler（本地状态、构建产物、本地机密）
+.wrangler/
+.dev.vars
+
