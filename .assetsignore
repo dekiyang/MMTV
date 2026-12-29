@@ -1,0 +1,37 @@
+# Workers 静态资源上传过滤：只发布浏览器真正需要的文件。
+# 目的：减小上传体积，并避免把服务端源码（server.mjs、api/、netlify/、functions/ 等）
+# 作为静态文件公开下载。Pages 部署不使用本文件（Pages 不上传隐藏文件）。
+node_modules
+.git
+.github
+.wrangler
+
+functions
+worker
+shared
+tests
+api
+netlify
+
+server.mjs
+middleware.js
+wrangler.toml
+.assetsignore
+.dev.vars
+.env
+.env.*
+
+package.json
+package-lock.json
+nodemon.json
+netlify.toml
+vercel.json
+render.yaml
+docker-compose.yml
+Dockerfile
+.dockerignore
+
+README.md
+CONTRIBUTING.md
+LICENSE
+VERSION.txt

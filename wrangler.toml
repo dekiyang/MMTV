@@ -1,23 +1,33 @@
-# Cloudflare Pages 部署配置
+# Cloudflare 部署配置：Workers + 静态资源（默认路径）
 #
-# 作用：声明本仓库是「Cloudflare Pages 项目」，静态资源在仓库根目录（"."），
-# 服务端逻辑由 functions/ 下的 Pages Functions 提供。
-# 没有这个文件时，`npx wrangler deploy` 会把根目录当成 Workers 静态资源项目，
-# 一旦发现 functions/ 目录就报错退出（Automatic configuration cannot migrate
-# Pages Functions to Workers yet），这就是构建失败的直接原因。
+# Workers Builds 要求 Deploy / Preview 两条命令必填，且都走 Workers：
+#   Deploy command : npx wrangler deploy
+#   Preview command: npx wrangler versions upload
 #
-# 部署方式（二选一）：
-#   1) 命令行：npx wrangler pages deploy
-#   2) Dashboard Git 集成：Build command 留空，Build output directory 填 /
+# 因此这里显式声明 Worker 入口 + 静态资源目录，替代之前的 Pages 形态
+# （pages_build_output_dir = "."）。后者在根目录同时有静态文件和 functions/ 时，
+# `npx wrangler deploy` 会报：
+#   This project has a `functions` directory and static files in its root ...
+# 现在静态文件由 [assets] 提供，functions/ 作为 Pages 路径保留，不再干扰 Workers 打包。
 #
-# 注意：不要用 `npx wrangler deploy`（Workers 部署命令），Pages Functions 不会被部署。
+# Pages 部署路径仍然可用（functions/ 未改动）：Dashboard 建 Pages 项目，构建命令留空、
+# 输出目录填 /；命令行可用 `npx wrangler pages deploy . --project-name mmtv`。
 
 name = "mmtv"
-pages_build_output_dir = "."
+main = "worker/index.mjs"
 compatibility_date = "2025-06-01"
 
-# 可选：m3u8 子列表缓存。函数内绑定的变量名固定为 LIBRETV_PROXY_KV，
-# 未绑定时函数会自动降级为不缓存，不影响播放。
+[assets]
+# 纯静态站点，无构建步骤，静态文件就在仓库根目录
+directory = "."
+# Worker 内通过 env.ASSETS.fetch() 读取静态文件
+binding = "ASSETS"
+# 必须为 true：否则 index.html / player.html 会被静态资源直接返回，
+# Worker 不执行，密码注入（{{PASSWORD}} 替换）与 /s= 兜底都会失效
+run_worker_first = true
+
+# 可选：m3u8 子列表缓存。函数内读取的绑定名固定为 LIBRETV_PROXY_KV，
+# 未绑定时自动跳过缓存，播放不受影响。
 # [[kv_namespaces]]
 # binding = "LIBRETV_PROXY_KV"
 # id = "<你的 KV 命名空间 ID>"
