@@ -603,6 +603,19 @@ function getCustomApiInfo(customApiIndex) {
     return customAPIs[index];
 }
 
+// 密码验证前发起的搜索（含 /s= 深链接）会被保护逻辑拦下。
+// 记住这次意图，验证成功后自动补跑，否则用户输完密码页面仍是空结果，看起来就是“搜索无效”。
+let pendingSearchAfterPassword = false;
+
+document.addEventListener('passwordVerified', () => {
+    if (!pendingSearchAfterPassword) return;
+    pendingSearchAfterPassword = false;
+    const input = document.getElementById('searchInput');
+    if (input && input.value.trim()) {
+        search();
+    }
+});
+
 // 搜索功能 - 修改为支持多选API和多页结果
 async function search() {
     // 强化的密码保护校验 - 防止绕过
@@ -613,12 +626,14 @@ async function search() {
             // 兼容性检查
             if (window.isPasswordProtected && window.isPasswordVerified) {
                 if (window.isPasswordProtected() && !window.isPasswordVerified()) {
+                    pendingSearchAfterPassword = true;
                     showPasswordModal && showPasswordModal();
                     return;
                 }
             }
         }
     } catch (error) {
+        pendingSearchAfterPassword = true;
         console.warn('Password protection check failed:', error.message);
         return;
     }
