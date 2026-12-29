@@ -231,6 +231,69 @@ div.player-loading-text {
     animation: spin 0.9s linear infinite;
 }
 
+/* 下一集倒计时：贴在画面右下角，不遮挡主要区域 */
+.next-episode-countdown {
+    position: absolute;
+    right: 16px;
+    /* 抬到控制栏之上，避免挡住进度条与音量 */
+    bottom: 64px;
+    z-index: 102;
+    background-color: rgba(17, 17, 17, 0.95);
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 12px 16px;
+    color: #fff;
+    text-align: right;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+}
+
+.next-episode-countdown.hidden {
+    display: none;
+}
+
+.countdown-title {
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.countdown-hint {
+    margin-top: 4px;
+    font-size: 12px;
+    color: #aaa;
+}
+
+.countdown-actions {
+    margin-top: 8px;
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+}
+
+.countdown-btn {
+    padding: 4px 12px;
+    font-size: 13px;
+    border-radius: 6px;
+    border: 1px solid #333;
+    background-color: #222;
+    color: #fff;
+    cursor: pointer;
+    transition: background-color 0.2s;
+    white-space: nowrap;
+}
+
+.countdown-btn:hover {
+    background-color: #333;
+}
+
+.countdown-btn-primary {
+    background-color: #23ade5;
+    border-color: #23ade5;
+}
+
+.countdown-btn-primary:hover {
+    background-color: #1a95c7;
+}
+
 .episode-active {
     background-color: #3b82f6 !important;
     border-color: #60a5fa !important;

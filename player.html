@@ -82,6 +82,15 @@
                     <div class="buffering-spinner"></div>
                     <span id="bufferingText">缓冲中…</span>
                 </div>
+                <!-- 下一集倒计时：默认 5 秒后自动播放，可立即播放或取消 -->
+                <div class="next-episode-countdown hidden" id="nextEpisodeCountdown">
+                    <div class="countdown-title" id="countdownTitle">即将播放下一集</div>
+                    <div class="countdown-hint"><span id="countdownSeconds">5</span> 秒后自动播放</div>
+                    <div class="countdown-actions">
+                        <button type="button" class="countdown-btn countdown-btn-primary" id="countdownPlayNow">立即播放</button>
+                        <button type="button" class="countdown-btn" id="countdownCancel">取消</button>
+                    </div>
+                </div>
             </div>
         </div>
 

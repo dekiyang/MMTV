@@ -196,7 +196,14 @@ function initializePageContent() {
     document.getElementById('autoplayToggle').addEventListener('change', function (e) {
         autoplayEnabled = e.target.checked;
         localStorage.setItem('autoplayEnabled', autoplayEnabled);
+        // 正在倒计时时关掉开关，立即收起倒计时
+        if (!autoplayEnabled) {
+            hideNextEpisodeCountdown();
+        }
     });
+
+    // 倒计时面板的「立即播放 / 取消」
+    setupNextEpisodeCountdownActions();
 
     // 优先使用URL传递的集数信息，否则从localStorage获取
     try {
@@ -516,6 +523,7 @@ async function initPlayer(videoUrl) {
         art = null;
     }
     hideBuffering();
+    hideNextEpisodeCountdown();
 
     // 配置HLS.js选项
     // 调优原则：先起播，再升档。起始清晰度交给 ABR（startLevel: -1），
@@ -925,18 +933,16 @@ async function initPlayer(videoUrl) {
 
         clearVideoProgress();
 
-        // 如果自动播放下一集开启，且确实有下一集
+        // 自动连播开启且确实有下一集：倒计时几秒后再切，期间可立即播放或取消
         if (autoplayEnabled && currentEpisodeIndex < currentEpisodes.length - 1) {
-            // 稍长延迟以确保所有事件处理完成
-            setTimeout(() => {
-                // 确认不是因为用户拖拽导致的假结束事件
-                playNextEpisode();
-                videoHasEnded = false; // 重置标志
-            }, 1000);
+            startNextEpisodeCountdown();
         } else {
             art.fullscreen = false;
         }
     });
+
+    // 用户重新播放当前视频（空格 / 点击 / 拖动进度条）时收起倒计时
+    art.on('video:play', hideNextEpisodeCountdown);
 
     // 添加双击全屏支持（触摸双击由设置手势层处理，这里只处理鼠标）
     art.on('video:playing', () => {
@@ -1180,6 +1186,9 @@ async function playEpisode(index) {
         progressSaveInterval = null;
     }
 
+    // 切集时收起「下一集倒计时」（上一集结束后可能正显示着）
+    hideNextEpisodeCountdown();
+
     // 首先隐藏之前可能显示的错误
     document.getElementById('error').style.display = 'none';
     // 显示加载指示器
@@ -1241,6 +1250,70 @@ function playPreviousEpisode() {
 function playNextEpisode() {
     if (currentEpisodeIndex < currentEpisodes.length - 1) {
         playEpisode(currentEpisodeIndex + 1);
+    }
+}
+
+// =================================
+// ========= 下一集倒计时 ==========
+// =================================
+const AUTOPLAY_COUNTDOWN_SECONDS = 5;
+let nextEpisodeCountdownTimer = null;
+
+// 收起倒计时（切集 / 换源 / 用户重新播放时都要收）
+function hideNextEpisodeCountdown() {
+    if (nextEpisodeCountdownTimer) {
+        clearInterval(nextEpisodeCountdownTimer);
+        nextEpisodeCountdownTimer = null;
+    }
+    const panel = document.getElementById('nextEpisodeCountdown');
+    if (panel) panel.classList.add('hidden');
+}
+
+// 播完一集后展示倒计时，到点仍未取消才切下一集（自动连播关闭时不会走到这里）
+function startNextEpisodeCountdown() {
+    const panel = document.getElementById('nextEpisodeCountdown');
+    if (!panel) return;
+
+    const titleEl = document.getElementById('countdownTitle');
+    const secondsEl = document.getElementById('countdownSeconds');
+    // 索引从 0 开始，下一集序号 = 当前索引 + 2
+    if (titleEl) titleEl.textContent = `即将播放第 ${currentEpisodeIndex + 2} 集`;
+    let remaining = AUTOPLAY_COUNTDOWN_SECONDS;
+    if (secondsEl) secondsEl.textContent = String(remaining);
+    panel.classList.remove('hidden');
+
+    if (nextEpisodeCountdownTimer) {
+        clearInterval(nextEpisodeCountdownTimer);
+    }
+    nextEpisodeCountdownTimer = setInterval(() => {
+        remaining--;
+        if (secondsEl) secondsEl.textContent = String(Math.max(0, remaining));
+        if (remaining <= 0) {
+            hideNextEpisodeCountdown();
+            videoHasEnded = false;
+            playNextEpisode();
+        }
+    }, 1000);
+}
+
+// 倒计时面板按钮：立即播放 / 取消本次连播（自动连播开关状态保持不变）
+function setupNextEpisodeCountdownActions() {
+    const playNowBtn = document.getElementById('countdownPlayNow');
+    const cancelBtn = document.getElementById('countdownCancel');
+    if (playNowBtn && playNowBtn.dataset.bound !== 'true') {
+        playNowBtn.dataset.bound = 'true';
+        playNowBtn.addEventListener('click', function () {
+            hideNextEpisodeCountdown();
+            videoHasEnded = false;
+            playNextEpisode();
+        });
+    }
+    if (cancelBtn && cancelBtn.dataset.bound !== 'true') {
+        cancelBtn.dataset.bound = 'true';
+        cancelBtn.addEventListener('click', function () {
+            hideNextEpisodeCountdown();
+            showToast('已取消本次自动播放', 'info');
+        });
     }
 }
 
