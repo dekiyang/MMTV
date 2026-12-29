@@ -499,6 +499,24 @@ async function fetchDoubanData(url) {
     }
 }
 
+// 豆瓣图片直链常被防盗链拦截，兜底改走 /proxy。onerror 是同步上下文，
+// 所以这里在加载失败时异步补上 auth/t 再写入 src，避免兜底请求被 401 拒绝。
+async function applyDoubanCoverFallback(img) {
+    img.onerror = null;
+    const originalCoverUrl = img.dataset.cover;
+    if (!originalCoverUrl) return;
+    try {
+        const proxyUrl = PROXY_URL + encodeURIComponent(originalCoverUrl);
+        const withAuth = window.ProxyAuth?.addAuthToProxyUrl
+            ? await window.ProxyAuth.addAuthToProxyUrl(proxyUrl)
+            : proxyUrl;
+        img.classList.add('object-contain');
+        img.src = withAuth;
+    } catch (error) {
+        console.error('豆瓣海报兜底加载失败:', error);
+    }
+}
+
 // 抽取渲染豆瓣卡片的逻辑到单独函数
 function renderDoubanCards(data, container) {
     // 创建文档片段以提高性能
@@ -531,16 +549,17 @@ function renderDoubanCards(data, container) {
             // 处理图片URL
             // 1. 直接使用豆瓣图片URL (添加no-referrer属性)
             const originalCoverUrl = item.cover;
-            
-            // 2. 也准备代理URL作为备选
-            const proxiedCoverUrl = PROXY_URL + encodeURIComponent(originalCoverUrl);
-            
+
+            // 2. 兜底代理URL由 applyDoubanCoverFallback 在出错时补鉴权后生成
+            //    （onerror 是同步上下文，不能在这里直接 await ProxyAuth）
+
             // 为不同设备优化卡片布局
             card.innerHTML = `
                 <div class="relative w-full aspect-[2/3] overflow-hidden cursor-pointer" onclick="fillAndSearchWithDouban('${safeTitle}')">
                     <img src="${originalCoverUrl}" alt="${safeTitle}" 
                         class="w-full h-full object-cover transition-transform duration-500 hover:scale-110"
-                        onerror="this.onerror=null; this.src='${proxiedCoverUrl}'; this.classList.add('object-contain');"
+                        data-cover="${String(originalCoverUrl).replace(/"/g, '&quot;')}"
+                        onerror="applyDoubanCoverFallback(this)"
                         loading="lazy" referrerpolicy="no-referrer">
                     <div class="absolute inset-0 bg-gradient-to-t from-black to-transparent opacity-60"></div>
                     <div class="absolute bottom-2 left-2 bg-black/70 text-white text-xs px-2 py-1 rounded-sm">
