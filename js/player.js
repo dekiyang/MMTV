@@ -95,6 +95,10 @@ let pendingSeekPosition = 0; // 换源后待恢复的播放位置（秒）
 // 播放偏好（音量 / 静音 / 倍速）：跨影片、跨集数沿用，与按集保存的进度分开存
 const PLAYBACK_PREFS_KEY = 'playerPlaybackPrefs';
 let playbackPrefsSaveTimer = null;
+// 移动端手势状态
+let cancelLongPressSpeed = null; // 由 setupLongPressSpeedControl 注入，手势层占用触摸时取消长按
+let lastTouchGestureAt = 0; // 最近一次触摸手势时间，用于屏蔽随后浏览器补发的 dblclick
+let playerBrightness = 1; // 画面亮度（1 = 原始亮度），用视频滤镜实现
 // 记住「上次成功播放」的来源：{ [视频标题]: { source, vodId, ts } }
 const LAST_GOOD_SOURCE_KEY = 'lastGoodPlaybackSource';
 const LAST_GOOD_SOURCE_MAX = 50;
@@ -299,6 +303,8 @@ function initializePageContent() {
 function handleKeyboardShortcuts(e) {
     // 忽略输入框中的按键事件
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+    // 带 Ctrl / Cmd 的组合是浏览器快捷键（Ctrl+F、Cmd+← 等），不拦截
+    if (e.ctrlKey || e.metaKey) return;
 
     // Alt + 左箭头 = 上一集
     if (e.altKey && e.key === 'ArrowLeft') {
@@ -321,7 +327,7 @@ function handleKeyboardShortcuts(e) {
     // 左箭头 = 快退
     if (!e.altKey && e.key === 'ArrowLeft') {
         if (art && art.currentTime > 5) {
-            art.currentTime -= 5;
+            art.currentTime = Math.max(0, art.currentTime - 5);
             showShortcutHint('快退', 'left');
             e.preventDefault();
         }
@@ -330,7 +336,8 @@ function handleKeyboardShortcuts(e) {
     // 右箭头 = 快进
     if (!e.altKey && e.key === 'ArrowRight') {
         if (art && art.currentTime < art.duration - 5) {
-            art.currentTime += 5;
+            // 末尾留 1s，避免误触直接触发 ended
+            art.currentTime = Math.min(art.duration - 1, art.currentTime + 5);
             showShortcutHint('快进', 'right');
             e.preventDefault();
         }
@@ -339,7 +346,9 @@ function handleKeyboardShortcuts(e) {
     // 上箭头 = 音量+
     if (e.key === 'ArrowUp') {
         if (art && art.volume < 1) {
-            art.volume += 0.1;
+            // 静音状态下调音量等于「取消静音」，否则按了没有声音反馈
+            if (art.muted) art.muted = false;
+            art.volume = Math.min(1, art.volume + 0.1);
             showShortcutHint('音量+', 'up');
             e.preventDefault();
         }
@@ -348,7 +357,7 @@ function handleKeyboardShortcuts(e) {
     // 下箭头 = 音量-
     if (e.key === 'ArrowDown') {
         if (art && art.volume > 0) {
-            art.volume -= 0.1;
+            art.volume = Math.max(0, art.volume - 0.1);
             showShortcutHint('音量-', 'down');
             e.preventDefault();
         }
@@ -368,6 +377,15 @@ function handleKeyboardShortcuts(e) {
         if (art) {
             art.fullscreen = !art.fullscreen;
             showShortcutHint('切换全屏', 'fullscreen');
+            e.preventDefault();
+        }
+    }
+
+    // m 键 = 静音 / 取消静音
+    if (e.key === 'm' || e.key === 'M') {
+        if (art) {
+            art.muted = !art.muted;
+            showShortcutHint(art.muted ? '已静音' : '取消静音', art.muted ? 'down' : 'up');
             e.preventDefault();
         }
     }
@@ -797,6 +815,8 @@ async function initPlayer(videoUrl) {
         hideControls();
         // 恢复并持续记录音量 / 静音 / 倍速
         setupPlaybackPrefsPersistence(playerInstance);
+        // 播放器重建后恢复手势调过的画面亮度
+        applyPlayerBrightness(playerBrightness);
     });
 
     // 全屏 Web 模式处理
@@ -887,6 +907,9 @@ async function initPlayer(videoUrl) {
     // 添加移动端长按三倍速播放功能
     setupLongPressSpeedControl();
 
+    // 添加移动端双击快进/快退、上下滑调音量与亮度
+    setupTouchGestures();
+
     // 视频播放结束事件
     art.on('video:ended', function () {
         videoHasEnded = true;
@@ -906,11 +929,14 @@ async function initPlayer(videoUrl) {
         }
     });
 
-    // 添加双击全屏支持
+    // 添加双击全屏支持（触摸双击由设置手势层处理，这里只处理鼠标）
     art.on('video:playing', () => {
         // 绑定双击事件到视频容器
-        if (art.video) {
+        if (art.video && art.video.dataset.dblclickBound !== 'true') {
+            art.video.dataset.dblclickBound = 'true';
             art.video.addEventListener('dblclick', () => {
+                // 触摸双击刚处理过：避免同一次连点既快进又全屏
+                if (Date.now() - lastTouchGestureAt < 800) return;
                 art.fullscreen = !art.fullscreen;
                 art.play();
             });
@@ -1496,6 +1522,18 @@ function setupLongPressSpeedControl() {
     let originalPlaybackRate = 1.0;
     let isLongPress = false;
 
+    // 手势层开始上下滑动时调用：立刻放弃长按计时，避免「滑一下音量」变成三倍速
+    cancelLongPressSpeed = function () {
+        if (longPressTimer) {
+            clearTimeout(longPressTimer);
+            longPressTimer = null;
+        }
+        if (isLongPress) {
+            art.video.playbackRate = originalPlaybackRate;
+            isLongPress = false;
+        }
+    };
+
     // 显示快速提示
     function showSpeedHint(speed) {
         showShortcutHint(`${speed}倍速`, 'right');
@@ -1598,6 +1636,145 @@ function setupLongPressSpeedControl() {
         if (longPressTimer) {
             clearTimeout(longPressTimer);
             longPressTimer = null;
+        }
+    });
+}
+
+// =================================
+// ========= 移动端手势 ============
+// =================================
+const TOUCH_SEEK_STEP = 10; // 双击快进/快退秒数
+const DOUBLE_TAP_WINDOW = 320; // 双击判定窗口（毫秒）
+const TOUCH_MOVE_THRESHOLD = 12; // 纵向滑动判定阈值（像素）
+
+// 按秒跳转（双击手势用），末尾留 1s 避免误触 ended
+function seekBySeconds(seconds) {
+    if (!art || !Number.isFinite(art.duration) || !art.duration) return;
+    const target = Math.min(art.duration - 1, Math.max(0, art.currentTime + seconds));
+    art.currentTime = target;
+    showShortcutHint(`${seconds > 0 ? '快进' : '快退'} ${Math.abs(seconds)} 秒`, seconds > 0 ? 'right' : 'left');
+}
+
+// 画面亮度：网页改不了系统亮度，用视频滤镜达到同样观感；播放器重建后按记录值恢复
+function applyPlayerBrightness(value) {
+    playerBrightness = Math.min(1, Math.max(0.25, value));
+    if (!art || !art.video) return playerBrightness;
+    art.video.style.filter = playerBrightness >= 1 ? '' : `brightness(${playerBrightness.toFixed(2)})`;
+    return playerBrightness;
+}
+
+// 双击左右区域快进/快退、上下滑动调音量（右半屏）与亮度（左半屏）
+// 与长按三倍速共存：一旦判定为上下滑动，立刻取消长按计时
+function setupTouchGestures() {
+    const playerElement = document.getElementById('player');
+    if (!playerElement || !art || !art.video) return;
+    // 播放器容器不随换源重建，事件只绑定一次
+    if (playerElement.dataset.touchGesturesBound === 'true') return;
+    playerElement.dataset.touchGesturesBound = 'true';
+
+    let startX = 0;
+    let startY = 0;
+    let startVolume = 1;
+    let startBrightness = 1;
+    let mode = ''; // '' | 'volume' | 'brightness'
+    let moved = false;
+    let lastTapTime = 0;
+    let lastTapX = 0;
+    let lastTapY = 0;
+    let firstTapWasPlaying = true;
+
+    playerElement.addEventListener('touchstart', function (e) {
+        if (e.touches.length !== 1 || !art || !art.video) return;
+        // 控制栏上的触摸交给 Artplayer（音量条、进度条拖动）
+        if (e.target.closest && e.target.closest('.art-bottom, .art-settings, .art-layer')) return;
+
+        const touch = e.touches[0];
+        startX = touch.clientX;
+        startY = touch.clientY;
+        startVolume = art.volume;
+        startBrightness = playerBrightness;
+        mode = '';
+        moved = false;
+        // 第一次点击前的播放状态，双击后用它还原（第一次点击会被 Artplayer 当作播放/暂停）
+        if (Date.now() - lastTapTime > DOUBLE_TAP_WINDOW) {
+            firstTapWasPlaying = !art.video.paused;
+        }
+    }, { passive: true });
+
+    playerElement.addEventListener('touchmove', function (e) {
+        if (e.touches.length !== 1 || !art || !art.video) return;
+
+        const touch = e.touches[0];
+        const dx = touch.clientX - startX;
+        const dy = touch.clientY - startY;
+
+        if (!mode) {
+            if (Math.abs(dy) < TOUCH_MOVE_THRESHOLD || Math.abs(dx) > Math.abs(dy)) return;
+            // 左半屏调亮度、右半屏调音量
+            const rect = playerElement.getBoundingClientRect();
+            mode = (touch.clientX - rect.left) < rect.width / 2 ? 'brightness' : 'volume';
+            // 手势成立：放弃长按三倍速
+            if (cancelLongPressSpeed) cancelLongPressSpeed();
+        }
+
+        moved = true;
+        e.preventDefault();
+        // 上滑为正：满屏高度对应 100% 调节量
+        const ratio = -dy / Math.max(1, playerElement.clientHeight);
+        if (mode === 'volume') {
+            const volume = Math.min(1, Math.max(0, startVolume + ratio));
+            art.volume = volume;
+            if (volume > 0 && art.muted) art.muted = false;
+            showShortcutHint(`音量 ${Math.round(volume * 100)}%`, ratio >= 0 ? 'up' : 'down');
+        } else {
+            const brightness = applyPlayerBrightness(startBrightness + ratio);
+            showShortcutHint(`亮度 ${Math.round(brightness * 100)}%`, ratio >= 0 ? 'up' : 'down');
+        }
+    }, { passive: false });
+
+    playerElement.addEventListener('touchend', function (e) {
+        if (mode) {
+            // 手势结束，这一次触摸不再当作点击
+            mode = '';
+            return;
+        }
+        if (moved) return;
+
+        const touch = e.changedTouches && e.changedTouches[0];
+        if (!touch) return;
+        const now = Date.now();
+        const isDoubleTap = now - lastTapTime < DOUBLE_TAP_WINDOW &&
+            Math.abs(touch.clientX - lastTapX) < 40 &&
+            Math.abs(touch.clientY - lastTapY) < 40;
+
+        if (!isDoubleTap) {
+            lastTapTime = now;
+            lastTapX = touch.clientX;
+            lastTapY = touch.clientY;
+            return;
+        }
+
+        lastTapTime = 0;
+        lastTouchGestureAt = now;
+        // 阻止第二次点击再触发一次播放/暂停
+        e.preventDefault();
+
+        const rect = playerElement.getBoundingClientRect();
+        const relativeX = touch.clientX - rect.left;
+        if (relativeX < rect.width * 0.35) {
+            seekBySeconds(-TOUCH_SEEK_STEP);
+        } else if (relativeX > rect.width * 0.65) {
+            seekBySeconds(TOUCH_SEEK_STEP);
+        } else {
+            art.fullscreen = !art.fullscreen;
+            showShortcutHint('切换全屏', 'fullscreen');
+        }
+
+        // 还原第一次点击前的播放状态
+        if (firstTapWasPlaying && art.video.paused) {
+            art.play();
+        } else if (!firstTapWasPlaying && !art.video.paused) {
+            art.pause();
         }
     });
 }

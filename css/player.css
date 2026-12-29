@@ -316,6 +316,8 @@ input:checked + .slider:before {
     z-index: 1000;
     opacity: 0;
     transition: opacity 0.3s ease;
+    /* 提示只做展示：不能挡住播放器的点击与手势 */
+    pointer-events: none;
 }
 
 .shortcut-hint.show {
