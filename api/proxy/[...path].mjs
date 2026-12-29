@@ -5,7 +5,7 @@ import { URL } from 'url'; // 使用 Node.js 内置 URL 处理
 import { sha256 } from '../../js/sha256.js'; // 全仓库唯一的 WebCrypto SHA-256 实现
 import { validateProxyAuthParams } from '../../shared/proxy-auth.mjs';
 import { checkProxyTarget } from '../../shared/ssrf-guard.mjs';
-import { isM3u8Content, shouldStreamUpstream, processM3u8Content, buildProxyAuthQuery } from '../../shared/hls-rewrite.mjs';
+import { isM3u8Content, shouldStreamUpstream, processM3u8Content, buildProxyAuthQuery, isM3u8Url } from '../../shared/hls-rewrite.mjs';
 
 // --- 配置 (从环境变量读取) ---
 const DEBUG_ENABLED = process.env.DEBUG === 'true';
@@ -161,6 +161,12 @@ function buildUpstreamHeaders(targetUrl, requestHeaders) {
         // 尝试设置一个合理的 Referer
         'Referer': requestHeaders['referer'] || new URL(targetUrl).origin,
     };
+    // Range 透传：fMP4 / BYTERANGE 播放器会按字节区间请求，不透传会退化成整包下载。
+    // m3u8 是文本列表，切片没有意义，这里直接忽略它的 Range。
+    const range = requestHeaders['range'] || requestHeaders['Range'];
+    if (range && !isM3u8Url(targetUrl)) {
+        headers['Range'] = range;
+    }
     // 清理空值的头
     Object.keys(headers).forEach(key => headers[key] === undefined || headers[key] === null || headers[key] === '' ? delete headers[key] : {});
     return headers;
@@ -336,17 +342,20 @@ export default async function handler(req, res) {
 
         // --- 二进制媒体（分片 / 密钥 / 图片 / 字幕等）直接流式透传，不整包读入内存 ---
         if (shouldStreamUpstream(finalUrl, contentType)) {
-            console.info(`流式透传二进制内容: ${finalUrl}, 类型: ${contentType}`);
+            const isPartial = upstream.status === 206;
+            console.info(`流式透传二进制内容: ${finalUrl}, 类型: ${contentType}, 状态: ${upstream.status}`);
             upstream.headers.forEach((value, key) => {
                 const lowerKey = key.toLowerCase();
                 if (!lowerKey.startsWith('access-control-') &&
                     lowerKey !== 'content-encoding' && // node-fetch 已解压
-                    lowerKey !== 'content-length') {
+                    // 206 的 content-length 是本次区间长度，必须原样回传；200 经过解压后长度已变
+                    (lowerKey !== 'content-length' || isPartial)) {
                     res.setHeader(key, value);
                 }
             });
             res.setHeader('Cache-Control', `public, max-age=${CACHE_TTL}`);
-            res.status(200);
+            // 206 Partial Content 必须原样回传状态码，播放器据此判断区间是否命中
+            res.status(upstream.status || 200);
             if (req.method === 'HEAD' || !upstream.body) {
                 res.end();
                 return;

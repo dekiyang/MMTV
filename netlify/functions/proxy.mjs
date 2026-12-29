@@ -5,7 +5,7 @@ import { URL } from 'url'; // Use Node.js built-in URL
 import { sha256 } from '../../js/sha256.js'; // 全仓库唯一的 WebCrypto SHA-256 实现
 import { validateProxyAuthParams } from '../../shared/proxy-auth.mjs';
 import { checkProxyTarget } from '../../shared/ssrf-guard.mjs';
-import { isM3u8Content, shouldStreamUpstream, processM3u8Content, buildProxyAuthQuery } from '../../shared/hls-rewrite.mjs';
+import { isM3u8Content, shouldStreamUpstream, processM3u8Content, buildProxyAuthQuery, isM3u8Url } from '../../shared/hls-rewrite.mjs';
 
 // --- Configuration (Read from Environment Variables) ---
 const DEBUG_ENABLED = process.env.DEBUG === 'true';
@@ -140,6 +140,16 @@ async function fetchWithRedirectCheck(targetUrl, headers) {
     throw new Error(`Too many redirects (${MAX_REDIRECTS}): ${targetUrl}`);
 }
 
+// Netlify 传入的 event.headers 键名大小写不固定，这里统一按小写查找
+function getHeaderValue(headers, name) {
+    if (!headers) return undefined;
+    const target = name.toLowerCase();
+    for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === target) return headers[key];
+    }
+    return undefined;
+}
+
 // 发起上游请求并校验状态（重定向逐跳校验）
 async function fetchUpstream(targetUrl, requestHeaders) {
     const headers = {
@@ -148,6 +158,12 @@ async function fetchUpstream(targetUrl, requestHeaders) {
         'Accept-Language': requestHeaders['accept-language'] || 'zh-CN,zh;q=0.9,en;q=0.8',
         'Referer': requestHeaders['referer'] || new URL(targetUrl).origin,
     };
+    // Range 透传：fMP4 / BYTERANGE 播放器按字节区间请求，不透传会退化成整包下载。
+    // m3u8 是文本列表，切片没有意义，直接忽略它的 Range。
+    const range = getHeaderValue(requestHeaders, 'range');
+    if (range && !isM3u8Url(targetUrl)) {
+        headers['Range'] = range;
+    }
     Object.keys(headers).forEach(key => headers[key] === undefined || headers[key] === null || headers[key] === '' ? delete headers[key] : {});
     logDebug(`Fetching target: ${targetUrl} with headers: ${JSON.stringify(headers)}`);
 
@@ -301,12 +317,23 @@ export const handler = async (event, context) => {
 
         // --- 二进制媒体：整包读取但有硬上限，按 base64 返回（文本方式会破坏二进制）---
         if (shouldStreamUpstream(finalUrl, contentType)) {
-            logDebug(`Returning binary content (base64): ${finalUrl}, Type: ${contentType}`);
+            logDebug(`Returning binary content (base64): ${finalUrl}, Type: ${contentType}, Status: ${upstream.status}`);
             const buffer = await readBufferCapped(upstream, MAX_INLINE_BYTES);
             const netlifyHeaders = { ...corsHeaders, 'Content-Type': contentType || 'application/octet-stream' };
             netlifyHeaders['Cache-Control'] = `public, max-age=${CACHE_TTL}`;
+            // 206 区间响应：Content-Range 必须回传，Content-Length 用本次实际字节数。
+            // m3u8 文本路径不会带 Range，因此这里不会出现 206 文本。
+            const contentRange = upstream.headers.get('content-range');
+            if (upstream.status === 206 && contentRange) {
+                netlifyHeaders['Content-Range'] = contentRange;
+            }
+            const acceptRanges = upstream.headers.get('accept-ranges');
+            if (acceptRanges) {
+                netlifyHeaders['Accept-Ranges'] = acceptRanges;
+            }
+            netlifyHeaders['Content-Length'] = String(buffer.length);
             return {
-                statusCode: 200,
+                statusCode: upstream.status || 200,
                 headers: netlifyHeaders,
                 body: buffer.toString('base64'),
                 isBase64Encoded: true,

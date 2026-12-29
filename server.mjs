@@ -8,6 +8,8 @@ import crypto from 'crypto';
 import dotenv from 'dotenv';
 import { validateProxyAuthParams } from './shared/proxy-auth.mjs';
 import { checkProxyTarget } from './shared/ssrf-guard.mjs';
+// 只复用 m3u8 路径判定（Range 是否透传），不参与 m3u8 重写
+import { isM3u8Url } from './shared/hls-rewrite.mjs';
 
 dotenv.config();
 
@@ -139,7 +141,8 @@ class BlockedTargetError extends Error {
 
 // 手动跟随重定向：每一跳都重新做 SSRF 校验，避免 302 跳到内网。
 // axios 默认 maxRedirects>0 会自己跟随且只在入口校验一次，故这里设为 0 手动处理。
-async function requestFollowingRedirects(targetUrl) {
+// extraHeaders 用于透传 Range 等客户端请求头（每一跳都要带，否则重定向后区间请求丢失）。
+async function requestFollowingRedirects(targetUrl, extraHeaders = {}) {
   let currentUrl = targetUrl;
   for (let hop = 0; hop <= config.maxRedirects; hop++) {
     try {
@@ -150,7 +153,8 @@ async function requestFollowingRedirects(targetUrl) {
         timeout: config.timeout,
         maxRedirects: 0,
         headers: {
-          'User-Agent': config.userAgent
+          'User-Agent': config.userAgent,
+          ...extraHeaders
         }
       });
     } catch (error) {
@@ -199,10 +203,17 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
     // 添加请求超时和重试逻辑
     const maxRetries = config.maxRetries;
     let retries = 0;
+
+    // Range 透传：fMP4 / BYTERANGE 播放器按字节区间请求，不透传会退化成整包下载。
+    // m3u8 是文本列表，切片没有意义，这里直接忽略它的 Range（与三端代理一致）。
+    const extraHeaders = {};
+    if (req.headers.range && !isM3u8Url(targetUrl)) {
+      extraHeaders.Range = req.headers.range;
+    }
     
     const makeRequest = async () => {
       try {
-        return await requestFollowingRedirects(targetUrl);
+        return await requestFollowingRedirects(targetUrl, extraHeaders);
       } catch (error) {
         // 重定向到黑名单目标属于确定性拒绝，不重试
         if (error instanceof BlockedTargetError) {
@@ -234,6 +245,9 @@ app.get('/proxy/:encodedUrl', async (req, res) => {
     
     sensitiveHeaders.forEach(header => delete headers[header]);
     res.set(headers);
+
+    // 206 Partial Content 必须原样回传状态码与 Content-Range，播放器据此判断区间是否命中
+    res.status(response.status || 200);
 
     // 管道传输响应流
     response.data.pipe(res);

@@ -127,6 +127,33 @@ before(async () => {
             res.writeHead(status, { 'Content-Type': type, ...extraHeaders });
             res.end(body);
         };
+        // 支持 Range 的上游：fMP4 / BYTERANGE 播放器依赖 206 + Content-Range
+        const sendRange = (request, response, type, body) => {
+            const matched = /^bytes=(\d*)-(\d*)$/.exec(String(request.headers.range || '').trim());
+            if (!matched) {
+                response.writeHead(200, {
+                    'Content-Type': type,
+                    'Content-Length': String(body.length),
+                    'Accept-Ranges': 'bytes',
+                });
+                return response.end(body);
+            }
+            const [, rawStart, rawEnd] = matched;
+            const start = rawStart === '' ? Math.max(body.length - Number(rawEnd), 0) : Number(rawStart);
+            const end = rawStart === '' || rawEnd === '' ? body.length - 1 : Number(rawEnd);
+            if (start > end || start >= body.length) {
+                response.writeHead(416, { 'Content-Range': `bytes */${body.length}` });
+                return response.end();
+            }
+            const chunk = body.subarray(start, end + 1);
+            response.writeHead(206, {
+                'Content-Type': type,
+                'Content-Length': String(chunk.length),
+                'Content-Range': `bytes ${start}-${end}/${body.length}`,
+                'Accept-Ranges': 'bytes',
+            });
+            return response.end(chunk);
+        };
         switch (pathname) {
             case '/master.m3u8':
                 return send(200, 'application/vnd.apple.mpegurl', MASTER_PLAYLIST);
@@ -143,7 +170,7 @@ before(async () => {
             case '/v/low.m3u8':
                 return send(200, 'application/vnd.apple.mpegurl', LOW_PLAYLIST);
             case '/v/seg1.ts':
-                return send(200, 'video/mp2t', SEGMENT_BYTES, { 'Content-Length': String(SEGMENT_BYTES.length) });
+                return sendRange(req, res, 'video/mp2t', SEGMENT_BYTES);
             case '/v/sub/seg2.ts':
             case '/v/low-seg.ts':
                 return send(200, 'video/mp2t', 'SEGMENT');
@@ -228,14 +255,14 @@ class VercelRes extends Writable {
     buffer() { return this.body !== null ? Buffer.from(this.body) : Buffer.concat(this.chunks); }
 }
 
-async function callVercel(targetUrl, { authQuery = AUTH_QUERY } = {}) {
+async function callVercel(targetUrl, { authQuery = AUTH_QUERY, headers = {} } = {}) {
     const encoded = encodeURIComponent(targetUrl);
     // 真实 Vercel 会把 :path* 捕获内容放进 req.query['...path']，这里按同样形状构造
     const req = {
         method: 'GET',
         url: `/proxy/${encoded}${authQuery ? `?${authQuery}` : ''}`,
         query: { '...path': [encoded] },
-        headers: {},
+        headers: { ...headers },
     };
     const res = new VercelRes();
     await vercelProxy(req, res);
@@ -250,7 +277,7 @@ async function callVercel(targetUrl, { authQuery = AUTH_QUERY } = {}) {
     return { status: res.statusCode, headers: res.headers, body: buffer.toString('utf8'), buffer, json: parseJson(res.body) };
 }
 
-async function callNetlify(targetUrl, { authQuery = AUTH_QUERY } = {}) {
+async function callNetlify(targetUrl, { authQuery = AUTH_QUERY, headers = {} } = {}) {
     const encoded = encodeURIComponent(targetUrl);
     const event = {
         httpMethod: 'GET',
@@ -258,7 +285,7 @@ async function callNetlify(targetUrl, { authQuery = AUTH_QUERY } = {}) {
         queryStringParameters: authQuery
             ? Object.fromEntries(new URLSearchParams(authQuery).entries())
             : {},
-        headers: {},
+        headers: { ...headers },
     };
     const result = await netlifyProxy(event, {});
     return {
@@ -270,9 +297,9 @@ async function callNetlify(targetUrl, { authQuery = AUTH_QUERY } = {}) {
     };
 }
 
-async function callCloudflare(targetUrl, { authQuery = AUTH_QUERY } = {}) {
+async function callCloudflare(targetUrl, { authQuery = AUTH_QUERY, headers = {} } = {}) {
     const encoded = encodeURIComponent(targetUrl);
-    const request = new Request(`http://libretv.local/proxy/${encoded}${authQuery ? `?${authQuery}` : ''}`, { method: 'GET' });
+    const request = new Request(`http://libretv.local/proxy/${encoded}${authQuery ? `?${authQuery}` : ''}`, { method: 'GET', headers });
     const env = {
         PASSWORD,
         BLOCKED_HOSTS: process.env.BLOCKED_HOSTS,
@@ -761,6 +788,50 @@ test('P3-5：二进制分片流式 / base64 透传且内容逐字节一致', asy
     const cloudflare = await callCloudflare(`${baseUrl}/v/seg1.ts`);
     assert.equal(cloudflare.status, 200);
     assert.ok(cloudflare.buffer.equals(SEGMENT_BYTES), 'Cloudflare 分片内容不一致');
+});
+
+// ==================== Range 透传（fMP4 / BYTERANGE） ====================
+
+const RANGE_HEADER = 'bytes=0-1023';
+
+function normalizeHeaders(headers) {
+    return Object.fromEntries(Object.entries(headers).map(([key, value]) => [key.toLowerCase(), value]));
+}
+
+function responseBytes(result) {
+    return result.buffer || Buffer.from(result.body, result.isBase64 ? 'base64' : 'utf8');
+}
+
+for (const platform of PLATFORMS) {
+    test(`${platform.name}：Range 透传返回 206 + Content-Range + 区间内容`, async () => {
+        const result = await platform.call(`${baseUrl}/v/seg1.ts`, { headers: { Range: RANGE_HEADER } });
+        const headers = normalizeHeaders(result.headers);
+        assert.equal(result.status, 206, '应原样回传 206');
+        assert.equal(headers['content-range'], `bytes 0-1023/${SEGMENT_BYTES.length}`, 'Content-Range 应透传');
+        assert.equal(headers['content-length'], '1024', 'Content-Length 应为区间长度');
+        const bytes = responseBytes(result);
+        assert.equal(bytes.length, 1024, '响应体应为区间字节数');
+        assert.ok(bytes.equals(SEGMENT_BYTES.subarray(0, 1024)), '区间内容应与上游一致');
+    });
+
+    test(`${platform.name}：m3u8 文本不透传 Range，仍完整重写并以 200 返回`, async () => {
+        const result = await platform.call(`${baseUrl}/master.m3u8`, { headers: { Range: 'bytes=0-30' } });
+        assert.equal(result.status, 200);
+        assert.match(result.body, /#EXT-X-STREAM-INF:BANDWIDTH=2000000/, '文本列表不应被切片');
+        assert.ok(result.body.includes('/proxy/'), '仍应完整重写');
+    });
+}
+
+test('P3-8：server.mjs 同样透传 Range，返回 206 + Content-Range', async () => {
+    const origin = `http://127.0.0.1:${selfHosted.port}`;
+    const response = await fetch(`${origin}/proxy/${encodeURIComponent(`${baseUrl}/v/seg1.ts`)}?${AUTH_QUERY}`, {
+        headers: { Range: RANGE_HEADER },
+    });
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get('content-range'), `bytes 0-1023/${SEGMENT_BYTES.length}`);
+    const buffer = Buffer.from(await response.arrayBuffer());
+    assert.equal(buffer.length, 1024);
+    assert.ok(buffer.equals(SEGMENT_BYTES.subarray(0, 1024)));
 });
 
 for (const platform of PLATFORMS) {
