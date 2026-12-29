@@ -90,7 +90,31 @@ export function isM3u8Content(content, contentType) {
 const MEDIA_PATH_PATTERN = /\.(ts|m4s|mp4|m4a|aac|mp3|key|jpg|jpeg|png|webp|gif|vtt|srt|ass)(\?|$)/i;
 const MEDIA_CONTENT_TYPE_PREFIXES = ['video/', 'audio/', 'image/'];
 
+// m3u8 的 MIME 类型判定。注意 audio/mpegurl、audio/x-mpegurl 也命中下面的 audio/ 前缀，
+// 但它们其实是播放列表而不是媒体流，必须先判定 m3u8 再决定是否流式透传。
+const M3U8_TYPE_PATTERN = /^(?:application|audio|video|text)\/(?:vnd\.apple\.mpegurl|x-mpegurl|mpegurl)$/i;
+const M3U8_PATH_PATTERN = /\.m3u8?$/i;
+
+export function isM3u8Type(contentType) {
+    if (!contentType || typeof contentType !== 'string') return false;
+    // 去掉 charset 等参数
+    return M3U8_TYPE_PATTERN.test(contentType.split(';')[0].trim());
+}
+
+function isM3u8Path(url) {
+    try {
+        return M3U8_PATH_PATTERN.test(new URL(url).pathname);
+    } catch {
+        return false;
+    }
+}
+
 export function shouldStreamUpstream(url, contentType) {
+    // 顺序很重要：m3u8 必须先判为文本，否则 audio/mpegurl 会被当成二进制整包透传，
+    // 列表里的相对地址不会被重写，代理播放随之失效。
+    if (isM3u8Type(contentType) || isM3u8Path(url)) {
+        return false;
+    }
     const type = (contentType || '').toLowerCase();
     if (MEDIA_CONTENT_TYPE_PREFIXES.some((prefix) => type.startsWith(prefix))) {
         return true;

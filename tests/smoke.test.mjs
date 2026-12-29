@@ -130,6 +130,14 @@ before(async () => {
         switch (pathname) {
             case '/master.m3u8':
                 return send(200, 'application/vnd.apple.mpegurl', MASTER_PLAYLIST);
+            case '/audio-master.m3u8':
+                // mux 等源站常用 audio/mpegurl 返回多码率主列表
+                return send(200, 'audio/mpegurl', MASTER_PLAYLIST);
+            case '/octet-master.m3u8':
+                // 部分源站只给 application/octet-stream，需要按路径判定为 m3u8
+                return send(200, 'application/octet-stream', MASTER_PLAYLIST);
+            case '/track.mp3':
+                return send(200, 'audio/mpeg', SEGMENT_BYTES, { 'Content-Length': String(SEGMENT_BYTES.length) });
             case '/v/high.m3u8':
                 return send(200, 'application/vnd.apple.mpegurl', HIGH_PLAYLIST);
             case '/v/low.m3u8':
@@ -461,6 +469,35 @@ for (const platform of PLATFORMS) {
         const result = await platform.call(`${baseUrl}/raw.txt`);
         assert.equal(result.status, 200);
         assert.equal(result.body, 'RAW-UPSTREAM-CONTENT');
+    });
+
+    test(`${platform.name}：audio/mpegurl 主列表按 m3u8 重写，不再当二进制直传`, async () => {
+        const result = await platform.call(`${baseUrl}/audio-master.m3u8`);
+        assert.equal(result.status, 200);
+        assert.match(result.body, /^#EXTM3U/, '应返回文本播放列表');
+        assert.match(result.body, /#EXT-X-STREAM-INF:BANDWIDTH=2000000/);
+        assert.ok(
+            result.body.includes(`/proxy/${encodeURIComponent(`${baseUrl}/v/high.m3u8`)}`),
+            '子列表应被重写为代理地址'
+        );
+        assert.ok(
+            !result.body.split('\n').some((line) => line.trim() === 'v/high.m3u8'),
+            '相对子列表行应被替换'
+        );
+    });
+
+    test(`${platform.name}：content-type 为 octet-stream 的 .m3u8 仍按 m3u8 重写`, async () => {
+        const result = await platform.call(`${baseUrl}/octet-master.m3u8`);
+        assert.equal(result.status, 200);
+        assert.match(result.body, /^#EXTM3U/);
+        assert.ok(result.body.includes('/proxy/'), '应按播放列表重写');
+    });
+
+    test(`${platform.name}：真正的音频二进制（audio/mpeg）仍原样透传`, async () => {
+        const result = await platform.call(`${baseUrl}/track.mp3`);
+        assert.equal(result.status, 200);
+        const bytes = result.buffer || Buffer.from(result.body, result.isBase64 ? 'base64' : 'utf8');
+        assert.ok(bytes.equals(SEGMENT_BYTES), '音频内容应逐字节一致');
     });
 
     test(`${platform.name}：重写出的子列表 / 分片自带鉴权，按原地址请求不再 401`, async () => {
