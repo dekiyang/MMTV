@@ -49,14 +49,85 @@ Pull Bot 会反复触发无效的 PR 和垃圾邮件，严重干扰项目维护�
 
 ### Cloudflare Pages
 
+> 本项目是**纯静态站点 + Pages Functions**，必须部署为 **Pages 项目**（不是 Workers）。
+> 仓库根目录的 [wrangler.toml](wrangler.toml) 已声明 `name = "mmtv"`、`pages_build_output_dir = "."`，
+> 服务端逻辑全部在 `functions/`（`_middleware.js` 密码注入、`proxy/[[path]].js` 代理）。
+
+#### 方式一：Dashboard 连接 Git（推荐）
+
 1. Fork 或克隆本仓库到您的 GitHub 账户
-2. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/)，进入 Pages 服务
-3. 点击"创建项目"，连接您的 GitHub 仓库
-4. 使用以下设置：
-   - 构建命令：留空（无需构建）
-   - 输出目录：留空（默认为根目录）
-5. **⚠️ 重要：在"设置" > "环境变量"中添加 `PASSWORD` 变量（必须设置）**
-6. 点击"保存并部署"
+2. 登录 [Cloudflare Dashboard](https://dash.cloudflare.com/) → **Workers & Pages** → **创建** → 切到 **Pages** 标签页（不要选 Worker）→ 连接您的 Git 仓库
+3. 项目名填 `mmtv`（与 `wrangler.toml` 的 `name` 保持一致）
+4. 构建配置：
+   - 框架预设：`None`
+   - **构建命令（Build command）：留空**
+   - **输出目录（Build output directory）：`/`**（即仓库根目录，本项目没有构建步骤）
+   - **不要**把部署命令填成 `npx wrangler deploy`（那是 Workers 的部署命令，会直接失败，见下方「常见坑」）
+5. **⚠️ 重要：在「设置」→「变量和机密」中添加 `PASSWORD`（必须设置）**
+6. 点击「保存并部署」。部署后的 Functions 生效路径为 `/proxy/*`，中间件对 `/`、`/index.html`、`/player.html`、`/s=*` 注入密码哈希
+
+#### 方式二：命令行 Wrangler
+
+```bash
+npx wrangler login
+# 读取 wrangler.toml：项目名 mmtv、输出目录为仓库根目录
+npx wrangler pages deploy
+
+# 需要显式指定时：
+# npx wrangler pages deploy . --project-name mmtv --branch main
+
+# 设置密码（也可以在 Dashboard 里配）
+npx wrangler pages secret put PASSWORD --project-name mmtv
+```
+
+首次执行会自动创建名为 `mmtv` 的 Pages 项目（得到 `https://mmtv.pages.dev`）。
+
+#### 可选环境变量
+
+除 `PASSWORD` 外，其余变量均可不配（Functions 内有默认值）：
+`REQUEST_TIMEOUT`、`MAX_REDIRECTS`、`M3U8_MAX_BYTES`、`CACHE_TTL`、`MAX_RECURSION`、
+`USER_AGENTS_JSON`（JSON 数组字符串）、`BLOCKED_HOSTS`、`BLOCKED_IP_PREFIXES`、
+`ALLOW_PRIVATE_PROXY_TARGETS`、`DEBUG`。
+
+m3u8 子列表缓存可选绑定 KV，**绑定变量名必须为 `LIBRETV_PROXY_KV`**（见 `wrangler.toml` 注释）；
+未绑定时函数自动跳过缓存，播放不受影响。
+
+#### 常见坑
+
+- **`npx wrangler deploy` 报 “This project has a `functions` directory and static files in its root”**：
+  根目录同时有静态文件和 `functions/` 时，Wrangler 会把根目录当 Workers 静态资源项目，而 Pages Functions
+  无法自动迁移到 Workers。加上 `wrangler.toml` 后该命令会明确提示「这是 Pages 项目，请用 `wrangler pages deploy`」，
+  CI 非交互环境仍会继续并以缺少入口文件失败 —— 因此**构建/部署命令必须留空或改成 `npx wrangler pages deploy`**。
+- **项目名显示成 `mmtv.production` / 建成了 Worker**：说明项目建在 Workers 下，Pages Functions 不会生效。
+  需在 Pages 里新建项目（名字 `mmtv`）。
+- **输出目录填成 `dist`、`public`、`build`**：仓库没有构建产物，会 404。必须填 `/`（仓库根目录）。
+- **改了 `functions/` 目录位置**：Functions 必须位于「输出目录」的 `functions/` 下。本项目输出目录就是根目录，
+  所以 `functions/_middleware.js`、`functions/proxy/[[path]].js` 天然满足；调整目录结构时需同步修改
+  `pages_build_output_dir`。
+- **`shared/` 的相对导入**：`functions/proxy/[[path]].js` 通过 `../../shared/*.mjs` 引用 `proxy-auth`/`ssrf-guard`/`hls-rewrite`，
+  Pages 打包（esbuild）会把这些模块内联进 Worker，无需额外配置；但不要把 `shared/` 移出仓库根目录。
+- **`/s=关键词` 深链接 404**：Pages 对未命中静态文件的路径没有兜底，依赖根目录 [_redirects](_redirects) 的
+  200 rewrite 回落到首页。rewrite 目标要写 `/` 而不是 `/index.html`——Pages 会把 `/index.html` 规范化成 `/`，
+  写成 `/index.html` 时本地 `wrangler pages dev` 会 308 跳到 `/`，搜索关键词丢失。
+  另外本地 `wrangler pages dev` 对未命中路径会兜底返回 `index.html`，本地正常不能证明线上正常。
+- **`/player.html` 被 308 跳到 `/player`**：Cloudflare Pages 会去掉 `.html` 后缀做「pretty URL」跳转，属正常行为，
+  密码注入仍然生效。
+- **忘记配 `PASSWORD`**：页面会提示设置密码，`/proxy/*` 一律返回 401。
+- 仓库根目录作为发布目录，意味着 `server.mjs`、`api/`、`netlify/` 等源码也会作为静态文件可被直接下载
+  （与 Vercel 部署一致）；这不影响功能与鉴权，如需收敛需另行调整目录结构。
+
+#### 本地验证
+
+```bash
+# 1) 打包 Pages Functions（验证 functions/ 与 shared/ 的相对导入）
+npx wrangler pages functions build --outdir .wrangler/functions-build
+
+# 2) 本地跑 Pages 运行时（含 Functions 与 _redirects）
+npx wrangler pages dev . --port 8788 --binding PASSWORD=test123
+#    http://localhost:8788/                     → 200，页面内 PASSWORD 为 test123 的 SHA-256
+#    http://localhost:8788/proxy/https%3A%2F%2Fexample.com%2Fa.m3u8 → 401（未带鉴权参数）
+#    http://localhost:8788/s=测试               → 200，回落到首页并注入密码哈希
+```
 
 ### Vercel
 
