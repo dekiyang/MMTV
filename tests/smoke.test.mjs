@@ -1,0 +1,738 @@
+// 最小 smoke 网：覆盖 P0/P1 之后的关键链路
+// 运行：npm run smoke（等价 node --test tests/smoke.test.mjs）
+//
+// 覆盖项：
+//   1. 代理鉴权（shared/proxy-auth.mjs）：合法 / 错误哈希 / 过期 / 畸形时间戳 / 未配置密码
+//   2. SSRF 黑名单：三端代理对 localhost 目标返回 400，与 server.mjs 行为一致
+//   3. 密码注入：server.mjs、Vercel middleware、Netlify 边缘函数、Cloudflare Pages 中间件
+//      注入的是 PASSWORD 的 SHA-256；必需页面缺占位符时返回 500（不再静默放行）
+//   4. m3u8 重写：三端代理把主列表选中最优子列表并把分片 / KEY / MAP 重写为 /proxy/
+//   5. 代理状态码：401（未鉴权）、400（SSRF）、200（正常）、500（上游失败）
+//   6. P3 不变量：/s= 深链接注入、注入后响应头、逐跳重定向校验、私网表精度、
+//      二进制流式透传与文本上限、上游超时、4xx 不重试、fetch 拦截抛错
+//      （这些断言均针对修复后的行为，改回旧实现会直接失败）
+
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import { Writable } from 'node:stream';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { webcrypto } from 'node:crypto';
+
+// --- 运行环境兜底（仓库声明支持 Node >= 16） ---
+if (!globalThis.crypto?.subtle) {
+    globalThis.crypto = webcrypto;
+}
+if (typeof globalThis.fetch !== 'function') {
+    const nodeFetch = await import('node-fetch');
+    globalThis.fetch = nodeFetch.default;
+    globalThis.Headers = nodeFetch.Headers;
+    globalThis.Request = nodeFetch.Request;
+    globalThis.Response = nodeFetch.Response;
+}
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PASSWORD = 'smoke-password';
+
+// 三端 handler 运行时会打印大量日志；统一转到 stderr，
+// 避免与 `node --test` 在 stdout 上的测试报告通道互相干扰。
+for (const method of ['log', 'info', 'warn', 'error', 'debug']) {
+    console[method] = (...args) => {
+        process.stderr.write(`${args.map((arg) => (typeof arg === 'string' ? arg : String(arg))).join(' ')}\n`);
+    };
+}
+
+// 三端代理在黑名单校验时才读取环境变量，这里先设定：
+// - 放行 127.0.0.1（本地片源桩），保留 localhost 用于 SSRF 用例
+// - 与 .env.example 的默认值保持一致
+process.env.PASSWORD = PASSWORD;
+process.env.BLOCKED_HOSTS = 'localhost';
+process.env.BLOCKED_IP_PREFIXES = '192.168.,10.,172.';
+process.env.DEBUG = 'false';
+// P3-4 起内置私网表默认拦截回环地址，smoke 的片源桩跑在 127.0.0.1 上，
+// 用这个「仅本地联调」开关放行内置表；环境变量附加黑名单（localhost）仍然生效。
+process.env.ALLOW_PRIVATE_PROXY_TARGETS = 'true';
+// 收紧文本上限与超时，便于用本地桩验证「超限 502 / 超时快速失败」
+process.env.M3U8_MAX_BYTES = '1024';
+process.env.REQUEST_TIMEOUT = '300';
+
+const { sha256 } = await import('../js/sha256.js');
+const { checkAuthToken, validateProxyAuthParams } = await import('../shared/proxy-auth.mjs');
+const { checkProxyTarget } = await import('../shared/ssrf-guard.mjs');
+const { default: vercelProxy } = await import('../api/proxy/[...path].mjs');
+const { handler: netlifyProxy } = await import('../netlify/functions/proxy.mjs');
+const { onRequest: cloudflareProxy } = await import('../functions/proxy/[[path]].js');
+const { default: vercelMiddleware } = await import('../middleware.js');
+const { onRequest: cloudflareMiddleware } = await import('../functions/_middleware.js');
+const { default: netlifyEdge } = await import('../netlify/edge-functions/inject-env.js');
+
+const PASSWORD_HASH = await sha256(PASSWORD);
+const AUTH_QUERY = `auth=${encodeURIComponent(PASSWORD_HASH)}&t=${Date.now()}`;
+
+// --- 本地片源桩 ---
+const MASTER_PLAYLIST = `#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+v/low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720
+v/high.m3u8
+`;
+
+const HIGH_PLAYLIST = `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:10
+#EXT-X-KEY:METHOD=AES-128,URI="key.bin"
+#EXTINF:10,
+seg1.ts
+#EXTINF:10,
+sub/seg2.ts
+#EXT-X-ENDLIST
+`;
+
+const LOW_PLAYLIST = `#EXTM3U
+#EXT-X-VERSION:3
+#EXTINF:10,
+low-seg.ts
+#EXT-X-ENDLIST
+`;
+
+const PAGE_WITH_PLACEHOLDER = '<!doctype html><html><body><script>window.__ENV__ = { PASSWORD: "{{PASSWORD}}" };</script></body></html>';
+const PAGE_WITHOUT_PLACEHOLDER = '<!doctype html><html><body><script>window.__ENV__ = { PASSWORD: "plain" };</script></body></html>';
+
+// 二进制分片（用于验证流式/base64 透传）与超限文本（用于验证 502）
+const SEGMENT_BYTES = Buffer.alloc(256 * 1024, 0xab);
+const BIG_PLAYLIST = `#EXTM3U\n#EXTINF:10,\n${'a'.repeat(4096)}\n`;
+const upstreamHits = { notFound: 0, serverError: 0 };
+
+let upstreamServer;
+let baseUrl;
+let selfHosted; // { child, port } 自托管 server.mjs 子进程，整套用例复用
+
+function listen(server) {
+    return new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => resolve(server.address().port));
+    });
+}
+
+before(async () => {
+    upstreamServer = http.createServer((req, res) => {
+        const pathname = req.url.split('?')[0];
+        const send = (status, type, body, extraHeaders = {}) => {
+            res.writeHead(status, { 'Content-Type': type, ...extraHeaders });
+            res.end(body);
+        };
+        switch (pathname) {
+            case '/master.m3u8':
+                return send(200, 'application/vnd.apple.mpegurl', MASTER_PLAYLIST);
+            case '/v/high.m3u8':
+                return send(200, 'application/vnd.apple.mpegurl', HIGH_PLAYLIST);
+            case '/v/low.m3u8':
+                return send(200, 'application/vnd.apple.mpegurl', LOW_PLAYLIST);
+            case '/v/seg1.ts':
+                return send(200, 'video/mp2t', SEGMENT_BYTES, { 'Content-Length': String(SEGMENT_BYTES.length) });
+            case '/v/sub/seg2.ts':
+            case '/v/low-seg.ts':
+                return send(200, 'video/mp2t', 'SEGMENT');
+            case '/v/key.bin':
+                return send(200, 'application/octet-stream', '0123456789abcdef');
+            case '/raw.txt':
+                return send(200, 'text/plain; charset=utf-8', 'RAW-UPSTREAM-CONTENT');
+            case '/page.html':
+                return send(200, 'text/html; charset=utf-8', PAGE_WITH_PLACEHOLDER);
+            case '/page-meta.html':
+                // 带旧 content-length / etag，验证注入后不会沿用
+                return send(200, 'text/html; charset=utf-8', PAGE_WITH_PLACEHOLDER, {
+                    'Content-Length': String(Buffer.byteLength(PAGE_WITH_PLACEHOLDER)),
+                    'ETag': '"stale-etag"',
+                });
+            case '/index.html':
+                return send(200, 'text/html; charset=utf-8', PAGE_WITHOUT_PLACEHOLDER);
+            case '/big.m3u8':
+                return send(200, 'application/vnd.apple.mpegurl', BIG_PLAYLIST);
+            case '/redirect-blocked': {
+                const port = String(req.headers.host || '').split(':')[1];
+                res.writeHead(302, { Location: `http://localhost:${port}/raw.txt` });
+                return res.end();
+            }
+            case '/redirect-ok':
+                res.writeHead(302, { Location: '/raw.txt' });
+                return res.end();
+            case '/slow':
+                return setTimeout(() => send(200, 'text/plain; charset=utf-8', 'slow'), 900);
+            case '/count-404':
+                upstreamHits.notFound++;
+                return send(404, 'text/plain; charset=utf-8', '404');
+            case '/count-500':
+                upstreamHits.serverError++;
+                return send(500, 'text/plain; charset=utf-8', '500');
+            default:
+                if (pathname.startsWith('/s=')) {
+                    return send(200, 'text/html; charset=utf-8', PAGE_WITH_PLACEHOLDER);
+                }
+                return send(404, 'text/plain; charset=utf-8', 'not found');
+        }
+    });
+    const port = await listen(upstreamServer);
+    baseUrl = `http://127.0.0.1:${port}`;
+    selfHosted = await startSelfHostedServer();
+});
+
+after(() => {
+    selfHosted?.child.kill('SIGTERM');
+    upstreamServer?.close();
+});
+
+function parseJson(text) {
+    try {
+        return JSON.parse(text);
+    } catch {
+        return null;
+    }
+}
+
+// --- 三端代理调用适配器（直接调用各平台 handler，无需部署） ---
+
+// Vercel 的 res 是 Node 可写流（流式分支会 pipe），这里用 Writable 模拟
+class VercelRes extends Writable {
+    constructor() {
+        super();
+        this.statusCode = 200;
+        this.headers = {};
+        this.body = null;
+        this.chunks = [];
+        this.headersSent = false;
+    }
+    _write(chunk, encoding, callback) {
+        this.chunks.push(Buffer.from(chunk));
+        callback();
+    }
+    setHeader(key, value) { this.headers[String(key).toLowerCase()] = value; return this; }
+    removeHeader(key) { delete this.headers[String(key).toLowerCase()]; return this; }
+    status(code) { this.statusCode = code; return this; }
+    json(payload) { this.body = JSON.stringify(payload); this.headersSent = true; return this; }
+    send(payload) { this.body = typeof payload === 'string' ? payload : String(payload); this.headersSent = true; this.end(); return this; }
+    buffer() { return this.body !== null ? Buffer.from(this.body) : Buffer.concat(this.chunks); }
+}
+
+async function callVercel(targetUrl, { authQuery = AUTH_QUERY } = {}) {
+    const encoded = encodeURIComponent(targetUrl);
+    // 真实 Vercel 会把 :path* 捕获内容放进 req.query['...path']，这里按同样形状构造
+    const req = {
+        method: 'GET',
+        url: `/proxy/${encoded}${authQuery ? `?${authQuery}` : ''}`,
+        query: { '...path': [encoded] },
+        headers: {},
+    };
+    const res = new VercelRes();
+    await vercelProxy(req, res);
+    if (!res.writableEnded && res.body === null) {
+        // 流式分支在 handler 返回后仍在 pipe，等它结束
+        await Promise.race([
+            new Promise((resolve) => res.once('finish', resolve)),
+            new Promise((resolve) => setTimeout(resolve, 3000)),
+        ]);
+    }
+    const buffer = res.buffer();
+    return { status: res.statusCode, headers: res.headers, body: buffer.toString('utf8'), buffer, json: parseJson(res.body) };
+}
+
+async function callNetlify(targetUrl, { authQuery = AUTH_QUERY } = {}) {
+    const encoded = encodeURIComponent(targetUrl);
+    const event = {
+        httpMethod: 'GET',
+        path: `/proxy/${encoded}`,
+        queryStringParameters: authQuery
+            ? Object.fromEntries(new URLSearchParams(authQuery).entries())
+            : {},
+        headers: {},
+    };
+    const result = await netlifyProxy(event, {});
+    return {
+        status: result?.statusCode,
+        headers: result?.headers || {},
+        body: String(result?.body ?? ''),
+        json: parseJson(result?.body),
+        isBase64: Boolean(result?.isBase64Encoded),
+    };
+}
+
+async function callCloudflare(targetUrl, { authQuery = AUTH_QUERY } = {}) {
+    const encoded = encodeURIComponent(targetUrl);
+    const request = new Request(`http://libretv.local/proxy/${encoded}${authQuery ? `?${authQuery}` : ''}`, { method: 'GET' });
+    const env = {
+        PASSWORD,
+        BLOCKED_HOSTS: process.env.BLOCKED_HOSTS,
+        BLOCKED_IP_PREFIXES: process.env.BLOCKED_IP_PREFIXES,
+        ALLOW_PRIVATE_PROXY_TARGETS: process.env.ALLOW_PRIVATE_PROXY_TARGETS,
+        M3U8_MAX_BYTES: process.env.M3U8_MAX_BYTES,
+        REQUEST_TIMEOUT: process.env.REQUEST_TIMEOUT,
+        MAX_RECURSION: '5',
+    };
+    const context = {
+        request,
+        env,
+        next: async () => new Response('', { status: 404 }),
+        waitUntil: () => {},
+    };
+    const response = await cloudflareProxy(context);
+    const buffer = Buffer.from(await response.arrayBuffer());
+    const body = buffer.toString('utf8');
+    return { status: response.status, headers: Object.fromEntries(response.headers.entries()), body, buffer, json: parseJson(body) };
+}
+
+const PLATFORMS = [
+    { name: 'Vercel', call: callVercel },
+    { name: 'Netlify', call: callNetlify },
+    { name: 'Cloudflare Pages', call: callCloudflare },
+];
+
+// ==================== 1. 代理鉴权 ====================
+
+test('鉴权：合法哈希 + 新鲜时间戳通过', () => {
+    const result = checkAuthToken({ authHash: PASSWORD_HASH, expectedHash: PASSWORD_HASH, timestamp: String(Date.now()) });
+    assert.deepEqual(result, { valid: true, reason: 'ok' });
+});
+
+test('鉴权：哈希不匹配拒绝', () => {
+    const result = checkAuthToken({ authHash: 'deadbeef', expectedHash: PASSWORD_HASH, timestamp: String(Date.now()) });
+    assert.equal(result.valid, false);
+    assert.equal(result.reason, 'hash-mismatch');
+});
+
+test('鉴权：时间戳过期拒绝（10 分钟窗口）', () => {
+    const result = checkAuthToken({
+        authHash: PASSWORD_HASH,
+        expectedHash: PASSWORD_HASH,
+        timestamp: String(Date.now() - 11 * 60 * 1000),
+    });
+    assert.equal(result.valid, false);
+    assert.equal(result.reason, 'expired');
+});
+
+test('鉴权：畸形时间戳拒绝（P1 收敛后的行为）', () => {
+    const result = checkAuthToken({ authHash: PASSWORD_HASH, expectedHash: PASSWORD_HASH, timestamp: 'abc' });
+    assert.equal(result.valid, false);
+    assert.equal(result.reason, 'invalid-timestamp');
+});
+
+test('鉴权：服务端未配置 PASSWORD 时一律拒绝', async () => {
+    const logger = { warn() {}, error() {} };
+    const searchParams = new URLSearchParams(AUTH_QUERY);
+    const withPassword = await validateProxyAuthParams(searchParams, { password: PASSWORD, hashPassword: sha256, logger });
+    assert.equal(withPassword, true);
+    const withoutPassword = await validateProxyAuthParams(searchParams, { password: '', hashPassword: sha256, logger });
+    assert.equal(withoutPassword, false);
+});
+
+for (const platform of PLATFORMS) {
+    test(`${platform.name}：缺少鉴权参数返回 401`, async () => {
+        const result = await platform.call(`${baseUrl}/raw.txt`, { authQuery: '' });
+        assert.equal(result.status, 401);
+    });
+
+    test(`${platform.name}：鉴权时间戳过期返回 401`, async () => {
+        const stale = `auth=${encodeURIComponent(PASSWORD_HASH)}&t=${Date.now() - 11 * 60 * 1000}`;
+        const result = await platform.call(`${baseUrl}/raw.txt`, { authQuery: stale });
+        assert.equal(result.status, 401);
+    });
+}
+
+// ==================== 2. SSRF 黑名单 ====================
+
+for (const platform of PLATFORMS) {
+    test(`${platform.name}：localhost 目标被 SSRF 黑名单拦截（400）`, async () => {
+        const result = await platform.call(`http://localhost:${upstreamServer.address().port}/raw.txt`);
+        assert.equal(result.status, 400);
+    });
+}
+
+// ==================== 3. 密码注入 ====================
+
+test('密码注入：server.mjs 渲染 index.html / player.html 时替换为 PASSWORD 的 SHA-256', async () => {
+    const { child, port } = await startSelfHostedServer();
+    try {
+        for (const route of ['/', '/player.html']) {
+            const response = await fetch(`http://127.0.0.1:${port}${route}`);
+            assert.equal(response.status, 200, `${route} 应返回 200`);
+            const html = await response.text();
+            assert.ok(html.includes(PASSWORD_HASH), `${route} 应注入密码哈希`);
+            assert.ok(!html.includes('{{PASSWORD}}'), `${route} 不应残留占位符`);
+        }
+    } finally {
+        child.kill('SIGTERM');
+    }
+});
+
+test('密码注入：Vercel middleware 注入哈希', async () => {
+    const response = await vercelMiddleware(new Request(`${baseUrl}/page.html`));
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.ok(html.includes(PASSWORD_HASH));
+    assert.ok(!html.includes('{{PASSWORD}}'));
+});
+
+test('密码注入：Vercel middleware 缺占位符的必需页面返回 500', async () => {
+    const response = await vercelMiddleware(new Request(`${baseUrl}/index.html`));
+    assert.equal(response.status, 500);
+});
+
+test('密码注入：Cloudflare Pages 中间件注入哈希且缺占位符时 500', async () => {
+    const makeContext = (pathname, html) => ({
+        request: new Request(`${baseUrl}${pathname}`),
+        env: { PASSWORD },
+        next: async () => new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }),
+    });
+
+    const ok = await cloudflareMiddleware(makeContext('/page.html', PAGE_WITH_PLACEHOLDER));
+    assert.equal(ok.status, 200);
+    const okHtml = await ok.text();
+    assert.ok(okHtml.includes(PASSWORD_HASH));
+    assert.ok(!okHtml.includes('{{PASSWORD}}'));
+
+    const missing = await cloudflareMiddleware(makeContext('/index.html', PAGE_WITHOUT_PLACEHOLDER));
+    assert.equal(missing.status, 500);
+});
+
+test('密码注入：Netlify 边缘函数注入哈希且缺占位符时 500', async () => {
+    const previousNetlify = globalThis.Netlify;
+    globalThis.Netlify = { env: { get: (key) => (key === 'PASSWORD' ? PASSWORD : '') } };
+    try {
+        const makeContext = (pathname, html) => ({
+            next: async () => new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } }),
+            request: new Request(`${baseUrl}${pathname}`),
+        });
+
+        const ok = await netlifyEdge(new Request(`${baseUrl}/page.html`), makeContext('/page.html', PAGE_WITH_PLACEHOLDER));
+        assert.equal(ok.status, 200);
+        const okHtml = await ok.text();
+        assert.ok(okHtml.includes(PASSWORD_HASH));
+        assert.ok(!okHtml.includes('{{PASSWORD}}'));
+
+        const missing = await netlifyEdge(new Request(`${baseUrl}/index.html`), makeContext('/index.html', PAGE_WITHOUT_PLACEHOLDER));
+        assert.equal(missing.status, 500);
+    } finally {
+        if (previousNetlify === undefined) delete globalThis.Netlify;
+        else globalThis.Netlify = previousNetlify;
+    }
+});
+
+// ==================== 4. m3u8 重写 + 5. 代理状态码 ====================
+
+for (const platform of PLATFORMS) {
+    test(`${platform.name}：m3u8 主列表选中最优子列表并重写分片 / KEY 为 /proxy/`, async () => {
+        const result = await platform.call(`${baseUrl}/master.m3u8`);
+        assert.equal(result.status, 200);
+        assert.match(result.body, /^#EXTM3U/);
+        // 选中 2000000 带宽的 high 子列表（low 不应出现）
+        assert.ok(!result.body.includes('low-seg.ts'), '不应选择低码率子列表');
+        // 分片、子目录分片、KEY 全部改写为内部代理路径
+        for (const target of [`${baseUrl}/v/seg1.ts`, `${baseUrl}/v/sub/seg2.ts`, `${baseUrl}/v/key.bin`]) {
+            assert.ok(result.body.includes(`/proxy/${encodeURIComponent(target)}`), `应把 ${target} 重写为 /proxy/`);
+        }
+        // 不应残留裸的相对分片行
+        assert.ok(!result.body.split('\n').some((line) => line.trim() === 'seg1.ts'));
+    });
+
+    test(`${platform.name}：非 m3u8 内容原样透传（200）`, async () => {
+        const result = await platform.call(`${baseUrl}/raw.txt`);
+        assert.equal(result.status, 200);
+        assert.equal(result.body, 'RAW-UPSTREAM-CONTENT');
+    });
+
+    test(`${platform.name}：上游失败返回 500`, async () => {
+        const result = await platform.call(`${baseUrl}/missing`);
+        assert.equal(result.status, 500);
+    });
+}
+
+// ==================== server.mjs 自托管链路 ====================
+
+test('server.mjs：未鉴权 401、SSRF 400、正常代理 200 且保持流式透传不改写 m3u8', async () => {
+    const origin = `http://127.0.0.1:${selfHosted.port}`;
+
+    const unauthorized = await fetch(`${origin}/proxy/${encodeURIComponent(`${baseUrl}/raw.txt`)}`);
+    assert.equal(unauthorized.status, 401);
+
+    const ssrf = await fetch(
+        `${origin}/proxy/${encodeURIComponent(`http://localhost:${upstreamServer.address().port}/raw.txt`)}?${AUTH_QUERY}`
+    );
+    assert.equal(ssrf.status, 400);
+
+    const ok = await fetch(`${origin}/proxy/${encodeURIComponent(`${baseUrl}/raw.txt`)}?${AUTH_QUERY}`);
+    assert.equal(ok.status, 200);
+    assert.equal(await ok.text(), 'RAW-UPSTREAM-CONTENT');
+
+    // 边界：server.mjs 是流式透传，不参与 m3u8 重写（重写只发生在三端）
+    const m3u8 = await fetch(`${origin}/proxy/${encodeURIComponent(`${baseUrl}/master.m3u8`)}?${AUTH_QUERY}`);
+    assert.equal(m3u8.status, 200);
+    const body = await m3u8.text();
+    assert.equal(body, MASTER_PLAYLIST);
+    assert.ok(!body.includes('/proxy/'));
+});
+
+// --- 启动自托管服务（server.mjs 是入口脚本，导入即监听，故用子进程） ---
+
+function getFreePort() {
+    return new Promise((resolve, reject) => {
+        const server = net.createServer();
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', () => {
+            const { port } = server.address();
+            server.close(() => resolve(port));
+        });
+    });
+}
+
+async function startSelfHostedServer() {
+    const port = await getFreePort();
+    const child = spawn(process.execPath, ['server.mjs'], {
+        cwd: ROOT,
+        env: {
+            ...process.env,
+            PORT: String(port),
+            PASSWORD,
+            BLOCKED_HOSTS: 'localhost',
+            BLOCKED_IP_PREFIXES: '192.168.,10.,172.',
+            REQUEST_TIMEOUT: '3000',
+            MAX_RETRIES: '2',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
+
+    // 等待端口就绪（最多 10 秒）
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+        if (child.exitCode !== null) {
+            throw new Error(`server.mjs 提前退出: ${stderr}`);
+        }
+        try {
+            const response = await fetch(`http://127.0.0.1:${port}/robots.txt`);
+            if (response.ok) return { child, port };
+        } catch {
+            // 尚未监听，继续等待
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    child.kill('SIGKILL');
+    throw new Error(`server.mjs 启动超时: ${stderr}`);
+}
+
+// ==================== 6. P3 不变量（改回旧实现即失败） ====================
+
+test('P3-1：/s= 深链接在 Vercel / Netlify 也注入密码哈希', async () => {
+    const vercelResponse = await vercelMiddleware(new Request(`${baseUrl}/s=测试关键词`));
+    assert.equal(vercelResponse.status, 200);
+    const vercelHtml = await vercelResponse.text();
+    assert.ok(vercelHtml.includes(PASSWORD_HASH), 'Vercel /s= 未注入哈希');
+    assert.ok(!vercelHtml.includes('{{PASSWORD}}'), 'Vercel /s= 残留占位符');
+
+    const previousNetlify = globalThis.Netlify;
+    globalThis.Netlify = { env: { get: (key) => (key === 'PASSWORD' ? PASSWORD : '') } };
+    try {
+        const netlifyResponse = await netlifyEdge(new Request(`${baseUrl}/s=测试关键词`), {
+            next: async () => new Response(PAGE_WITH_PLACEHOLDER, {
+                status: 200,
+                headers: { 'Content-Type': 'text/html; charset=utf-8' },
+            }),
+        });
+        const netlifyHtml = await netlifyResponse.text();
+        assert.ok(netlifyHtml.includes(PASSWORD_HASH), 'Netlify /s= 未注入哈希');
+        assert.ok(!netlifyHtml.includes('{{PASSWORD}}'), 'Netlify /s= 残留占位符');
+    } finally {
+        if (previousNetlify === undefined) delete globalThis.Netlify;
+        else globalThis.Netlify = previousNetlify;
+    }
+});
+
+test('P3-1：server.mjs 的 /s= 路由同样注入密码哈希', async () => {
+    const response = await fetch(`http://127.0.0.1:${selfHosted.port}/s=测试`);
+    assert.equal(response.status, 200);
+    assert.ok((await response.text()).includes(PASSWORD_HASH));
+});
+
+test('P3-2：注入后不沿用原始 content-length / etag（三端）', async () => {
+    const staleHeaders = () => ({
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Length': String(Buffer.byteLength(PAGE_WITH_PLACEHOLDER)),
+        'ETag': '"stale-etag"',
+    });
+
+    const vercelResponse = await vercelMiddleware(new Request(`${baseUrl}/page-meta.html`));
+
+    const previousNetlify = globalThis.Netlify;
+    globalThis.Netlify = { env: { get: (key) => (key === 'PASSWORD' ? PASSWORD : '') } };
+    let netlifyResponse;
+    try {
+        netlifyResponse = await netlifyEdge(new Request(`${baseUrl}/page-meta.html`), {
+            next: async () => new Response(PAGE_WITH_PLACEHOLDER, { status: 200, headers: staleHeaders() }),
+        });
+    } finally {
+        if (previousNetlify === undefined) delete globalThis.Netlify;
+        else globalThis.Netlify = previousNetlify;
+    }
+
+    const cfResponse = await cloudflareMiddleware({
+        request: new Request(`${baseUrl}/page-meta.html`),
+        env: { PASSWORD },
+        next: async () => new Response(PAGE_WITH_PLACEHOLDER, { status: 200, headers: staleHeaders() }),
+    });
+
+    const cases = [
+        ['Vercel', vercelResponse, await vercelResponse.clone().text()],
+        ['Netlify', netlifyResponse, await netlifyResponse.clone().text()],
+        ['Cloudflare', cfResponse, await cfResponse.clone().text()],
+    ];
+    for (const [label, response, body] of cases) {
+        const bytes = Buffer.byteLength(body, 'utf8');
+        const declared = response.headers.get('content-length');
+        assert.ok(declared === null || Number(declared) === bytes, `${label} 仍沿用旧 content-length (${declared} vs ${bytes})`);
+        assert.equal(response.headers.get('etag'), null, `${label} 仍沿用旧 etag`);
+        assert.ok(body.includes(PASSWORD_HASH), `${label} 注入内容不完整`);
+    }
+});
+
+for (const platform of PLATFORMS) {
+    test(`${platform.name}：重定向逐跳校验，302 跳 localhost 返回 400`, async () => {
+        const blocked = await platform.call(`${baseUrl}/redirect-blocked`);
+        assert.equal(blocked.status, 400, '跳内网的重定向应被拦截');
+
+        const ok = await platform.call(`${baseUrl}/redirect-ok`);
+        assert.equal(ok.status, 200);
+        assert.equal(ok.body, 'RAW-UPSTREAM-CONTENT');
+    });
+}
+
+test('P3-3：server.mjs 同样逐跳校验重定向', async () => {
+    const origin = `http://127.0.0.1:${selfHosted.port}`;
+    const blocked = await fetch(`${origin}/proxy/${encodeURIComponent(`${baseUrl}/redirect-blocked`)}?${AUTH_QUERY}`);
+    assert.equal(blocked.status, 400);
+
+    const ok = await fetch(`${origin}/proxy/${encodeURIComponent(`${baseUrl}/redirect-ok`)}?${AUTH_QUERY}`);
+    assert.equal(ok.status, 200);
+    assert.equal(await ok.text(), 'RAW-UPSTREAM-CONTENT');
+});
+
+test('P3-4：内置私网表覆盖 [::1] / IPv4-mapped / 数字变体，且不误杀 172.32.x', () => {
+    const mustBlock = [
+        'http://localhost/x',
+        'http://127.0.0.1/x',
+        'http://2130706433/x',
+        'http://0x7f.1/x',
+        'http://[::1]/x',
+        'http://[::ffff:127.0.0.1]/x',
+        'http://10.1.2.3/x',
+        'http://172.16.0.1/x',
+        'http://192.168.1.1/x',
+        'http://169.254.169.254/latest/meta-data',
+        'ftp://example.com/x',
+    ];
+    for (const url of mustBlock) {
+        assert.equal(checkProxyTarget(url, { allowPrivateNetwork: false }).allowed, false, `应拦截 ${url}`);
+    }
+
+    const mustAllow = [
+        'http://example.com/x',
+        'https://cdn.example.com/a.m3u8',
+        'http://8.8.8.8/x',
+        'http://172.15.0.1/x',
+        'http://172.32.0.1/x',
+    ];
+    for (const url of mustAllow) {
+        assert.equal(checkProxyTarget(url, { allowPrivateNetwork: false }).allowed, true, `应放行 ${url}`);
+    }
+});
+
+test('P3-4：环境变量黑名单仅为附加，未配置时私网仍然被拦截', () => {
+    assert.equal(checkProxyTarget('http://127.0.0.1/x', { allowPrivateNetwork: false, blockedHosts: '', blockedIpPrefixes: '' }).allowed, false);
+    assert.equal(checkProxyTarget('http://example.com/x', { allowPrivateNetwork: false, blockedHosts: 'example.com' }).allowed, false);
+    assert.equal(checkProxyTarget('http://8.8.8.8/x', { allowPrivateNetwork: false, blockedIpPrefixes: '8.8.' }).allowed, false);
+});
+
+test('P3-4：关闭联调开关后三端代理直接拒绝回环目标（内置表生效）', async () => {
+    const previous = process.env.ALLOW_PRIVATE_PROXY_TARGETS;
+    process.env.ALLOW_PRIVATE_PROXY_TARGETS = 'false';
+    try {
+        for (const platform of PLATFORMS) {
+            const result = await platform.call(`${baseUrl}/raw.txt`);
+            assert.equal(result.status, 400, `${platform.name} 未拦截回环目标`);
+        }
+    } finally {
+        process.env.ALLOW_PRIVATE_PROXY_TARGETS = previous;
+    }
+});
+
+test('P3-5：二进制分片流式 / base64 透传且内容逐字节一致', async () => {
+    const vercel = await callVercel(`${baseUrl}/v/seg1.ts`);
+    assert.equal(vercel.status, 200);
+    assert.ok(vercel.buffer.equals(SEGMENT_BYTES), 'Vercel 分片内容不一致');
+
+    const netlify = await callNetlify(`${baseUrl}/v/seg1.ts`);
+    assert.equal(netlify.status, 200);
+    assert.equal(netlify.isBase64, true, 'Netlify 二进制应按 base64 返回');
+    assert.ok(Buffer.from(netlify.body, 'base64').equals(SEGMENT_BYTES), 'Netlify 分片内容不一致');
+
+    const cloudflare = await callCloudflare(`${baseUrl}/v/seg1.ts`);
+    assert.equal(cloudflare.status, 200);
+    assert.ok(cloudflare.buffer.equals(SEGMENT_BYTES), 'Cloudflare 分片内容不一致');
+});
+
+for (const platform of PLATFORMS) {
+    test(`${platform.name}：文本超过 M3U8_MAX_BYTES 返回 502`, async () => {
+        const result = await platform.call(`${baseUrl}/big.m3u8`);
+        assert.equal(result.status, 502);
+    });
+}
+
+for (const platform of PLATFORMS) {
+    test(`${platform.name}：上游超时快速失败（REQUEST_TIMEOUT=300ms）`, async () => {
+        const startedAt = Date.now();
+        const result = await platform.call(`${baseUrl}/slow`);
+        const elapsed = Date.now() - startedAt;
+        assert.equal(result.status, 500);
+        assert.ok(elapsed < 700, `超时未生效，耗时 ${elapsed}ms`);
+    });
+}
+
+test('P3-6：server.mjs 对 4xx 不重试、对 5xx 重试', async () => {
+    const origin = `http://127.0.0.1:${selfHosted.port}`;
+
+    upstreamHits.notFound = 0;
+    const notFound = await fetch(`${origin}/proxy/${encodeURIComponent(`${baseUrl}/count-404`)}?${AUTH_QUERY}`);
+    assert.equal(notFound.status, 404);
+    assert.equal(upstreamHits.notFound, 1, '4xx 不应重试');
+
+    upstreamHits.serverError = 0;
+    const serverError = await fetch(`${origin}/proxy/${encodeURIComponent(`${baseUrl}/count-500`)}?${AUTH_QUERY}`);
+    assert.equal(serverError.status, 500);
+    assert.equal(upstreamHits.serverError, 3, 'MAX_RETRIES=2 时 5xx 应请求 3 次');
+});
+
+test('P3-7：/api/ 请求在密码未验证时抛出明确错误而非返回 undefined', async () => {
+    const code = fs.readFileSync(path.join(ROOT, 'js/api.js'), 'utf8');
+    const sandbox = {
+        console,
+        URL,
+        Response,
+        setTimeout,
+        clearTimeout,
+        window: {
+            location: { origin: 'http://libretv.local' },
+            fetch: async () => ({ ok: true, json: async () => ({}) }),
+            isPasswordProtected: () => true,
+            isPasswordVerified: () => false,
+        },
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(code, sandbox, { filename: 'js/api.js' });
+
+    await assert.rejects(() => sandbox.window.fetch('/api/search?wd=test'), /密码未验证/);
+});
