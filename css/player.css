@@ -234,6 +234,24 @@ div.player-loading-text {
     display: flex;
     align-items: center;
     justify-content: center;
+    gap: 12px;
+}
+
+/* 续播提示里的「从头开始」按钮 */
+.position-restore-restart {
+    background-color: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    color: #fff;
+    font-size: 13px;
+    line-height: 1;
+    padding: 6px 10px;
+    border-radius: 4px;
+    cursor: pointer;
+    transition: background-color 0.2s ease;
+}
+
+.position-restore-restart:hover {
+    background-color: rgba(255, 255, 255, 0.3);
 }
 
 .switch {

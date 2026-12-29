@@ -92,6 +92,18 @@ let adFilteringEnabled = true; // 默认开启广告过滤
 let progressSaveInterval = null; // 定期保存进度的计时器
 let currentVideoUrl = ''; // 记录当前实际的视频URL
 let pendingSeekPosition = 0; // 换源后待恢复的播放位置（秒）
+// 播放偏好（音量 / 静音 / 倍速）跨影片记忆；进度按「影片 + 集数」记忆
+const PLAYER_PREFS_KEY = 'playerPreferences';
+const PROGRESS_KEY_PREFIX = 'videoProgress_v2_';
+const DEFAULT_PLAYER_PREFS = { volume: 0.8, muted: false, rate: 1 };
+let playerPrefs = loadPlayerPrefs();
+let longPressSpeedActive = false; // 移动端长按重播期间的临时倍速不写入偏好
+let rateTrackingReady = false; // 首个 loadedmetadata 之前不记忆倍速（避免初始化时的 1x 覆盖）
+let progressSaveSuspended = false; // 换集/换源过程中暂停写进度，避免旧媒体把进度写到新集的键上
+// 待补跳的续播位置：页内换集/换源时媒体元素可能在 loadedmetadata 之后才重建，
+// 需要在 canplay / playing 阶段补跳（最多补两次，避免和用户拖动打架）
+let pendingResumeSeek = 0;
+let pendingResumeSeekAttempts = 0;
 // 记住「上次成功播放」的来源：{ [视频标题]: { source, vodId, ts } }
 const LAST_GOOD_SOURCE_KEY = 'lastGoodPlaybackSource';
 const LAST_GOOD_SOURCE_MAX = 50;
@@ -425,6 +437,90 @@ async function resolvePlaybackUrl(videoUrl) {
     }
 }
 
+// =================================
+// ========= 播放偏好记忆 ==========
+// =================================
+// 读取上次的音量 / 静音 / 倍速；非法值回落到默认值，避免旧数据把播放器调成静音或 0 倍速
+function loadPlayerPrefs() {
+    const prefs = { ...DEFAULT_PLAYER_PREFS };
+    try {
+        const raw = localStorage.getItem(PLAYER_PREFS_KEY);
+        if (!raw) return prefs;
+        const saved = JSON.parse(raw);
+        if (saved && typeof saved === 'object') {
+            if (Number.isFinite(saved.volume)) prefs.volume = Math.min(1, Math.max(0, saved.volume));
+            if (typeof saved.muted === 'boolean') prefs.muted = saved.muted;
+            if (Number.isFinite(saved.rate) && saved.rate >= 0.5 && saved.rate <= 2) prefs.rate = saved.rate;
+        }
+    } catch (e) {
+    }
+    return prefs;
+}
+
+function savePlayerPrefs(patch) {
+    playerPrefs = { ...playerPrefs, ...patch };
+    try {
+        localStorage.setItem(PLAYER_PREFS_KEY, JSON.stringify(playerPrefs));
+    } catch (e) {
+    }
+}
+
+// 音量 / 静音 / 倍速变化时写回 localStorage（多个影片共享同一份偏好）
+function setupPlayerPreferenceTracking() {
+    if (!art || !art.video) return;
+    const video = art.video;
+    if (video.dataset.prefsBound === '1') return;
+    video.dataset.prefsBound = '1';
+
+    // 音量与静音：任何变化都是用户意图，直接记忆
+    video.addEventListener('volumechange', () => {
+        const patch = { muted: Boolean(video.muted) };
+        if (Number.isFinite(video.volume)) patch.volume = Math.round(video.volume * 100) / 100;
+        savePlayerPrefs(patch);
+    });
+
+    // 倍速：初始化阶段媒体元素会自己发一次 1x 的 ratechange，
+    // 若此时就记忆会把上次的倍速覆盖掉，所以等首个 loadedmetadata 之后再记忆。
+    video.addEventListener('ratechange', () => {
+        if (!rateTrackingReady || longPressSpeedActive) return;
+        // 超过 2 倍的只可能是长按加速等临时行为，不记忆
+        if (Number.isFinite(video.playbackRate) && video.playbackRate >= 0.5 && video.playbackRate <= 2) {
+            savePlayerPrefs({ rate: video.playbackRate });
+        }
+    });
+}
+
+// 把记忆的倍速套用到当前播放器（音量 / 静音在创建时已通过选项应用）
+function applyPlayerPrefs() {
+    if (!art || !art.video) return;
+    try {
+        if (playerPrefs.rate !== art.video.playbackRate) {
+            art.video.playbackRate = playerPrefs.rate;
+        }
+        // 同步默认倍速，媒体元素重新加载时也保持记忆值
+        art.video.defaultPlaybackRate = playerPrefs.rate;
+    } catch (e) {
+    }
+}
+
+// 续播补跳：到达目标位置或补跳次数用完即解除
+function applyPendingResumeSeek() {
+    if (!pendingResumeSeek || !art || !art.video) return;
+    const video = art.video;
+    const duration = video.duration;
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    if (Math.abs(video.currentTime - pendingResumeSeek) < 1 || pendingResumeSeek >= duration - 2) {
+        pendingResumeSeek = 0;
+        return;
+    }
+    if (pendingResumeSeekAttempts >= 2) {
+        pendingResumeSeek = 0;
+        return;
+    }
+    pendingResumeSeekAttempts++;
+    video.currentTime = pendingResumeSeek;
+}
+
 // 初始化播放器
 async function initPlayer(videoUrl) {
     if (!videoUrl) {
@@ -437,6 +533,7 @@ async function initPlayer(videoUrl) {
     // 新的播放实例：旧实例的延迟回调（换源/看门狗）会因代次不匹配而被丢弃
     playbackGeneration++;
     const generation = playbackGeneration;
+    rateTrackingReady = false;
 
     // 销毁旧实例
     if (art) {
@@ -497,9 +594,9 @@ async function initPlayer(videoUrl) {
         url: playbackUrl,
         type: 'm3u8',
         title: videoTitle,
-        volume: 0.8,
+        volume: playerPrefs.volume,
         isLive: false,
-        muted: false,
+        muted: playerPrefs.muted,
         autoplay: true,
         pip: true,
         autoSize: false,
@@ -685,6 +782,10 @@ async function initPlayer(videoUrl) {
         }
     });
 
+    // 套用记忆的倍速，并开始监听音量 / 静音 / 倍速变化
+    applyPlayerPrefs();
+    setupPlayerPreferenceTracking();
+
     // artplayer 没有 'fullscreenWeb:enter', 'fullscreenWeb:exit' 等事件
     // 所以原控制栏隐藏代码并没有起作用
     // 实际起作用的是 artplayer 默认行为，它支持自动隐藏工具栏
@@ -751,9 +852,17 @@ async function initPlayer(videoUrl) {
         handleFullScreen(isFullScreen, false);
     });
 
+    // 媒体真正可播时补跳续播位置（见 applyPendingResumeSeek）
+    art.on('video:canplay', applyPendingResumeSeek);
+    art.on('video:playing', applyPendingResumeSeek);
+
     art.on('video:loadedmetadata', function() {
         document.getElementById('player-loading').style.display = 'none';
         videoHasEnded = false; // 视频加载时重置结束标志
+        // 换源 / 换集后沿用记忆的倍速（部分浏览器重建 media 后会重置回 1x）
+        applyPlayerPrefs();
+        // 首个 loadedmetadata 之后才允许记忆倍速变化
+        rateTrackingReady = true;
         // 换源保留进度：优先级高于 URL / localStorage 中记录的进度
         const resumeFromSwitch = pendingSeekPosition;
         pendingSeekPosition = 0;
@@ -761,36 +870,39 @@ async function initPlayer(videoUrl) {
         const urlParams = new URLSearchParams(window.location.search);
         const savedPosition = parseInt(urlParams.get('position') || '0');
 
+        let resumeTarget = 0;
         if (resumeFromSwitch > 10 && resumeFromSwitch < art.duration - 2) {
-            art.currentTime = resumeFromSwitch;
-            showPositionRestoreHint(resumeFromSwitch);
+            resumeTarget = resumeFromSwitch;
         } else if (savedPosition > 10 && savedPosition < art.duration - 2) {
-            // 如果URL中有有效的播放位置参数，直接使用它
-            art.currentTime = savedPosition;
-            showPositionRestoreHint(savedPosition);
-        } else {
-            // 否则尝试从本地存储恢复播放进度
-            try {
-                const progressKey = 'videoProgress_' + getVideoId();
-                const progressStr = localStorage.getItem(progressKey);
-                if (progressStr && art.duration > 0) {
-                    const progress = JSON.parse(progressStr);
-                    if (
-                        progress &&
-                        typeof progress.position === 'number' &&
-                        progress.position > 10 &&
-                        progress.position < art.duration - 2
-                    ) {
-                        art.currentTime = progress.position;
-                        showPositionRestoreHint(progress.position);
-                    }
-                }
-            } catch (e) {
+            // URL 中有有效的播放位置参数（从观看历史进入）
+            resumeTarget = savedPosition;
+        } else if (art.duration > 0) {
+            // 否则按「影片 + 集数」从本地存储恢复；快看完（最后 2%）不续播
+            const progress = readSavedProgress();
+            if (
+                progress &&
+                typeof progress.position === 'number' &&
+                progress.position > 10 &&
+                progress.position < art.duration - 2
+            ) {
+                resumeTarget = progress.position;
             }
+        }
+
+        if (resumeTarget > 0) {
+            // 页内换集/换源时媒体元素可能在本事件之后才真正就绪，
+            // 所以除了这里先跳一次，还要在 canplay / playing 时补跳
+            pendingResumeSeek = resumeTarget;
+            pendingResumeSeekAttempts = 0;
+            applyPendingResumeSeek();
+            showPositionRestoreHint(resumeTarget);
         }
 
         // 设置进度条点击监听
         setupProgressBarPreciseClicks();
+
+        // 新媒体的元数据已就绪，恢复进度写入
+        progressSaveSuspended = false;
 
         // 视频加载成功后，在稍微延迟后将其添加到观看历史
         setTimeout(saveToHistory, 3000);
@@ -1032,6 +1144,8 @@ async function playEpisode(index) {
     if (art && art.video && !art.video.paused && !videoHasEnded) {
         saveCurrentProgress();
     }
+    // 从这里开始到新集元数据就绪，禁止再写进度（旧媒体的 timeupdate 会晚到）
+    progressSaveSuspended = true;
 
     // 清除进度保存计时器
     if (progressSaveInterval) {
@@ -1060,9 +1174,12 @@ async function playEpisode(index) {
     currentVideoUrl = url;
     videoHasEnded = false; // 重置视频结束标志
     pendingSeekPosition = 0; // 换集不沿用换源时的待恢复进度
+    pendingResumeSeek = 0;
+    pendingResumeSeekAttempts = 0;
     resetPlaybackRecovery(); // 换集属于新的播放尝试
 
-    clearVideoProgress();
+    // 这里不清进度：进度按「影片 + 集数」记录，切到新集时应恢复它自己的续播点
+    // （旧实现按当前地址清，会把目标集已有的进度误删）
 
     // 更新URL参数（不刷新页面）
     const currentUrl = new URL(window.location.href);
@@ -1310,16 +1427,20 @@ function saveToHistory() {
     }
 }
 
-// 显示恢复位置提示
+// 显示续播提示：告知从哪儿续播，并提供「从头开始」入口
 function showPositionRestoreHint(position) {
     if (!position || position < 10) return;
+
+    // 同一时刻只保留一条提示
+    document.querySelectorAll('.position-restore-hint').forEach(el => el.remove());
 
     // 创建提示元素
     const hint = document.createElement('div');
     hint.className = 'position-restore-hint';
     hint.innerHTML = `
         <div class="hint-content">
-            已从 ${formatTime(position)} 继续播放
+            <span>已从 ${formatTime(position)} 继续播放</span>
+            <button type="button" class="position-restore-restart">从头开始</button>
         </div>
     `;
 
@@ -1331,15 +1452,30 @@ function showPositionRestoreHint(position) {
         return; // Exit if container not found
     }
 
+    const restartButton = hint.querySelector('.position-restore-restart');
+    if (restartButton) {
+        restartButton.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (art) {
+                pendingResumeSeek = 0;
+                art.currentTime = 0;
+                art.play().catch(() => {});
+            }
+            hideHint();
+        });
+    }
+
+    function hideHint() {
+        hint.classList.remove('show');
+        setTimeout(() => hint.remove(), 300);
+    }
+
     // 显示提示
     setTimeout(() => {
         hint.classList.add('show');
 
-        // 3秒后隐藏
-        setTimeout(() => {
-            hint.classList.remove('show');
-            setTimeout(() => hint.remove(), 300);
-        }, 3000);
+        // 6秒后隐藏（留出点击「从头开始」的时间）
+        setTimeout(hideHint, 6000);
     }, 100);
 }
 
@@ -1366,13 +1502,16 @@ function startProgressSaveInterval() {
 
 // 保存当前播放进度
 function saveCurrentProgress() {
+    // 换集 / 换源过渡期：此时 currentEpisodeIndex 已指向新集，
+    // 但 video 里还是旧内容，写入会污染新集的续播点
+    if (progressSaveSuspended) return;
     if (!art || !art.video) return;
     const currentTime = art.video.currentTime;
     const duration = art.video.duration;
     if (!duration || currentTime < 1) return;
 
-    // 在localStorage中保存进度
-    const progressKey = `videoProgress_${getVideoId()}`;
+    // 在localStorage中保存进度（按影片 + 集数，换源后仍能续播）
+    const progressKey = getProgressStorageKey();
     const progressData = {
         position: currentTime,
         duration: duration,
@@ -1461,6 +1600,7 @@ function setupLongPressSpeedControl() {
             // 长按超过500ms，设置为3倍速
             art.video.playbackRate = 3.0;
             isLongPress = true;
+            longPressSpeedActive = true;
             showSpeedHint(3.0);
 
             // 只在确认为长按时阻止默认行为
@@ -1478,6 +1618,7 @@ function setupLongPressSpeedControl() {
 
         // 如果是长按状态，恢复原始播放速度
         if (isLongPress) {
+            longPressSpeedActive = false;
             art.video.playbackRate = originalPlaybackRate;
             isLongPress = false;
             showSpeedHint(originalPlaybackRate);
@@ -1498,6 +1639,7 @@ function setupLongPressSpeedControl() {
 
         // 如果是长按状态，恢复原始播放速度
         if (isLongPress) {
+            longPressSpeedActive = false;
             art.video.playbackRate = originalPlaybackRate;
             isLongPress = false;
         }
@@ -1513,6 +1655,7 @@ function setupLongPressSpeedControl() {
     // 视频暂停时取消长按状态
     art.video.addEventListener('pause', function () {
         if (isLongPress) {
+            longPressSpeedActive = false;
             art.video.playbackRate = originalPlaybackRate;
             isLongPress = false;
         }
@@ -1524,13 +1667,40 @@ function setupLongPressSpeedControl() {
     });
 }
 
-// 清除视频进度记录
+// 清除视频进度记录（同时清掉按影片/集数的新键与按播放地址的旧键）
 function clearVideoProgress() {
-    const progressKey = `videoProgress_${getVideoId()}`;
-    try {
-        localStorage.removeItem(progressKey);
-    } catch (e) {
+    getProgressCandidateKeys().forEach((key) => {
+        try {
+            localStorage.removeItem(key);
+        } catch (e) {
+        }
+    });
+}
+
+// 进度键：按「影片标题 + 集数」生成，换源 / 换播放地址后进度不丢
+function getProgressStorageKey() {
+    const title = currentVideoTitle || '未知视频';
+    return `${PROGRESS_KEY_PREFIX}${encodeURIComponent(title)}_${currentEpisodeIndex}`;
+}
+
+// 读取顺序：新键优先，旧版按播放地址的键作为历史数据兜底
+function getProgressCandidateKeys() {
+    return [getProgressStorageKey(), `videoProgress_${getVideoId()}`];
+}
+
+function readSavedProgress() {
+    for (const key of getProgressCandidateKeys()) {
+        try {
+            const raw = localStorage.getItem(key);
+            if (!raw) continue;
+            const progress = JSON.parse(raw);
+            if (progress && typeof progress.position === 'number') {
+                return progress;
+            }
+        } catch (e) {
+        }
     }
+    return null;
 }
 
 // 获取视频唯一标识
@@ -2003,12 +2173,17 @@ function applySourceSwitch({ sourceKey, vodId, title, episodes, index, position 
         resetPlaybackRecovery();
     }
 
+    // 换源过渡期不写进度，避免旧媒体的 timeupdate 写到新来源的键上
+    progressSaveSuspended = true;
+
     currentVideoTitle = title || currentVideoTitle;
     currentEpisodes = episodes;
     currentEpisodeIndex = index;
     currentVideoUrl = targetUrl;
     videoHasEnded = false;
     pendingSeekPosition = position > 10 ? position : 0;
+    pendingResumeSeek = 0;
+    pendingResumeSeekAttempts = 0;
 
     // 保存状态：刷新页面 / 返回后仍停留在新的来源
     try {
