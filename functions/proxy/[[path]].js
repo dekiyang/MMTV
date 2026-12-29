@@ -295,7 +295,7 @@ export async function onRequest(context) {
         }
     }
 
-    // 共享重写核心的依赖注入：抓取、日志、递归上限与 KV 子列表缓存
+    // 共享重写核心的依赖注入：抓取、日志、递归上限与 KV 播放列表缓存
     function buildRewriteOptions() {
         let kvNamespace = null;
         try {
@@ -326,7 +326,7 @@ export async function onRequest(context) {
                     // 使用 waitUntil 异步写入缓存，不阻塞响应返回
                     // 注意 KV 的写入限制 (免费版每天 1000 次)
                     waitUntil(kvNamespace.put(`m3u8_processed:${variantUrl}`, processedVariant, { expirationTtl: CACHE_TTL }));
-                    logDebug(`已将处理后的子列表写入缓存: ${variantUrl}`);
+                    logDebug(`已将处理后的播放列表写入缓存: ${variantUrl}`);
                 } catch (kvError) {
                     logDebug(`向 KV 写入缓存失败 (m3u8_processed:${variantUrl}): ${kvError.message}`);
                 }

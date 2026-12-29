@@ -6,7 +6,8 @@
 //   2. SSRF 黑名单：三端代理对 localhost 目标返回 400，与 server.mjs 行为一致
 //   3. 密码注入：server.mjs、Vercel middleware、Netlify 边缘函数、Cloudflare Pages 中间件
 //      注入的是 PASSWORD 的 SHA-256；必需页面缺占位符时返回 500（不再静默放行）
-//   4. m3u8 重写：三端代理把主列表选中最优子列表并把分片 / KEY / MAP 重写为 /proxy/
+//   4. m3u8 重写：三端代理保留主列表全部子列表（交给播放器做 ABR）并把子列表 /
+//      分片 / KEY / MAP 重写为 /proxy/
 //   5. 代理状态码：401（未鉴权）、400（SSRF）、200（正常）、500（上游失败）
 //   6. P3 不变量：/s= 深链接注入、注入后响应头、逐跳重定向校验、私网表精度、
 //      二进制流式透传与文本上限、上游超时、4xx 不重试、fetch 拦截抛错
@@ -424,18 +425,28 @@ test('密码注入：Netlify 边缘函数注入哈希且缺占位符时 500', as
 // ==================== 4. m3u8 重写 + 5. 代理状态码 ====================
 
 for (const platform of PLATFORMS) {
-    test(`${platform.name}：m3u8 主列表选中最优子列表并重写分片 / KEY 为 /proxy/`, async () => {
-        const result = await platform.call(`${baseUrl}/master.m3u8`);
-        assert.equal(result.status, 200);
-        assert.match(result.body, /^#EXTM3U/);
-        // 选中 2000000 带宽的 high 子列表（low 不应出现）
-        assert.ok(!result.body.includes('low-seg.ts'), '不应选择低码率子列表');
-        // 分片、子目录分片、KEY 全部改写为内部代理路径
+    test(`${platform.name}：m3u8 主列表保留全部子列表，子列表分片 / KEY 重写为 /proxy/`, async () => {
+        const master = await platform.call(`${baseUrl}/master.m3u8`);
+        assert.equal(master.status, 200);
+        assert.match(master.body, /^#EXTM3U/);
+        // 主列表原样保留：高/低码率子列表都在，码率选择权交回播放器（ABR）
+        assert.match(master.body, /#EXT-X-STREAM-INF:BANDWIDTH=800000/);
+        assert.match(master.body, /#EXT-X-STREAM-INF:BANDWIDTH=2000000/);
+        for (const variant of ['v/low.m3u8', 'v/high.m3u8']) {
+            const target = `${baseUrl}/${variant}`;
+            assert.ok(master.body.includes(`/proxy/${encodeURIComponent(target)}`), `应把 ${variant} 重写为 /proxy/`);
+        }
+        // 不应残留裸的相对子列表行
+        assert.ok(!master.body.split('\n').some((line) => line.trim() === 'v/high.m3u8'));
+
+        // 播放器按需拉取子列表时，分片、子目录分片、KEY 全部改写为内部代理路径
+        const variant = await platform.call(`${baseUrl}/v/high.m3u8`);
+        assert.equal(variant.status, 200);
         for (const target of [`${baseUrl}/v/seg1.ts`, `${baseUrl}/v/sub/seg2.ts`, `${baseUrl}/v/key.bin`]) {
-            assert.ok(result.body.includes(`/proxy/${encodeURIComponent(target)}`), `应把 ${target} 重写为 /proxy/`);
+            assert.ok(variant.body.includes(`/proxy/${encodeURIComponent(target)}`), `应把 ${target} 重写为 /proxy/`);
         }
         // 不应残留裸的相对分片行
-        assert.ok(!result.body.split('\n').some((line) => line.trim() === 'seg1.ts'));
+        assert.ok(!variant.body.split('\n').some((line) => line.trim() === 'seg1.ts'));
     });
 
     test(`${platform.name}：非 m3u8 内容原样透传（200）`, async () => {
