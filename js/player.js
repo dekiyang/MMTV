@@ -306,8 +306,15 @@ function initializePageContent() {
 
 // 处理键盘快捷键
 function handleKeyboardShortcuts(e) {
-    // 忽略输入框中的按键事件
-    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+    // 忽略输入框 / 可编辑区域中的按键事件
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable) return;
+
+    // 换源弹窗打开时，快捷键不应作用在背后的播放器上
+    const modal = document.getElementById('modal');
+    if (modal && !modal.classList.contains('hidden')) return;
+
+    // 长按按键不重复触发（空格/方向键连续触发会来回跳）
+    if (e.repeat) return;
 
     // Alt + 左箭头 = 上一集
     if (e.altKey && e.key === 'ArrowLeft') {
@@ -348,8 +355,9 @@ function handleKeyboardShortcuts(e) {
     // 上箭头 = 音量+
     if (e.key === 'ArrowUp') {
         if (art && art.volume < 1) {
-            art.volume += 0.1;
-            showShortcutHint('音量+', 'up');
+            // 取整到 10%，避免 0.30000000000000004 这类值写进偏好
+            art.volume = Math.min(1, Math.round((art.volume + 0.1) * 10) / 10);
+            showShortcutHint(`音量 ${Math.round(art.volume * 100)}%`, 'up');
             e.preventDefault();
         }
     }
@@ -357,8 +365,8 @@ function handleKeyboardShortcuts(e) {
     // 下箭头 = 音量-
     if (e.key === 'ArrowDown') {
         if (art && art.volume > 0) {
-            art.volume -= 0.1;
-            showShortcutHint('音量-', 'down');
+            art.volume = Math.max(0, Math.round((art.volume - 0.1) * 10) / 10);
+            showShortcutHint(`音量 ${Math.round(art.volume * 100)}%`, 'down');
             e.preventDefault();
         }
     }
@@ -377,6 +385,15 @@ function handleKeyboardShortcuts(e) {
         if (art) {
             art.fullscreen = !art.fullscreen;
             showShortcutHint('切换全屏', 'fullscreen');
+            e.preventDefault();
+        }
+    }
+
+    // m 键 = 静音 / 取消静音
+    if (e.key === 'm' || e.key === 'M') {
+        if (art) {
+            art.muted = !art.muted;
+            showShortcutHint(art.muted ? '已静音' : '取消静音', art.muted ? 'down' : 'up');
             e.preventDefault();
         }
     }
