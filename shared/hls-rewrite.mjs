@@ -1,8 +1,8 @@
 // m3u8 重写核心（三端代理共用：Vercel / Netlify / Cloudflare Pages）
 //
-// 边界说明：server.mjs 不参与本模块。自托管端是“流式透传”上游响应
-// （axios stream 直接 pipe），不做任何 m3u8 解析与改写；把本模块并入
-// server.mjs 会改变其透传行为，故明确排除。
+// 边界说明：server.mjs 不参与 m3u8 解析与改写。自托管端是“流式透传”上游响应
+// （axios stream 直接 pipe）；把改写逻辑并入 server.mjs 会改变其透传行为，故明确排除。
+// server.mjs 只复用 isM3u8Url() 来判断是否透传 Range。
 //
 // 本模块只负责“解析 + 重写”这一核心，HTTP 抓取、KV 缓存、响应构造仍留在
 // 各平台处理器里，通过 options 注入：
@@ -107,6 +107,12 @@ function isM3u8Path(url) {
     } catch {
         return false;
     }
+}
+
+// 供各端代理判断「要不要把 Range 转给上游」：m3u8 是文本列表，
+// 局部切片既无法重写也没有意义，Range 只对分片 / fMP4 等二进制生效。
+export function isM3u8Url(url) {
+    return isM3u8Path(url);
 }
 
 export function shouldStreamUpstream(url, contentType) {

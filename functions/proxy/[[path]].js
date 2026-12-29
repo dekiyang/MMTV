@@ -4,7 +4,7 @@ import { sha256 } from '../../js/sha256.js'; // 全仓库唯一的 WebCrypto SHA
 import { validateProxyAuthParams } from '../../shared/proxy-auth.mjs';
 import { checkProxyTarget } from '../../shared/ssrf-guard.mjs';
 // m3u8 解析与重写与其他两端共用同一份核心实现
-import { isM3u8Content, shouldStreamUpstream, processM3u8Content, buildProxyAuthQuery } from '../../shared/hls-rewrite.mjs';
+import { isM3u8Content, shouldStreamUpstream, processM3u8Content, buildProxyAuthQuery, isM3u8Url } from '../../shared/hls-rewrite.mjs';
 
 // --- 配置 (现在从 Cloudflare 环境变量读取) ---
 // 在 Cloudflare Pages 设置 -> 函数 -> 环境变量绑定 中设置以下变量:
@@ -217,7 +217,7 @@ export async function onRequest(context) {
     }
 
     function buildUpstreamHeaders(targetUrl) {
-        return new Headers({
+        const headers = new Headers({
             'User-Agent': getRandomUserAgent(),
             'Accept': '*/*',
             // 尝试传递一些原始请求的头信息
@@ -225,6 +225,13 @@ export async function onRequest(context) {
             // 尝试设置 Referer 为目标网站的域名，或者传递原始 Referer
             'Referer': request.headers.get('Referer') || new URL(targetUrl).origin
         });
+        // Range 透传：fMP4 / BYTERANGE 播放器按字节区间请求，不透传会退化成整包下载。
+        // m3u8 是文本列表，切片没有意义，直接忽略它的 Range。
+        const range = request.headers.get('Range');
+        if (range && !isM3u8Url(targetUrl)) {
+            headers.set('Range', range);
+        }
+        return headers;
     }
 
     function tooLargeError(limit) {
@@ -401,15 +408,22 @@ export async function onRequest(context) {
 
         // --- 二进制媒体（分片 / 密钥 / 图片等）：直接流式返回，绝不整包读入 Worker 内存 ---
         if (shouldStreamUpstream(finalUrl, contentType)) {
-            logDebug(`流式返回二进制内容: ${finalUrl}, 类型: ${contentType}`);
+            const isPartial = upstream.status === 206;
+            logDebug(`流式返回二进制内容: ${finalUrl}, 类型: ${contentType}, 状态: ${upstream.status}`);
             const streamHeaders = new Headers(upstream.headers);
             streamHeaders.delete('Content-Encoding');
-            streamHeaders.delete('Content-Length');
+            // 206 的 Content-Length 是本次区间长度，必须保留；200 可能经过解压，长度不可信
+            if (!isPartial) {
+                streamHeaders.delete('Content-Length');
+            }
             streamHeaders.set('Cache-Control', `public, max-age=${CACHE_TTL}`);
             streamHeaders.set('Access-Control-Allow-Origin', '*');
             streamHeaders.set('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
             streamHeaders.set('Access-Control-Allow-Headers', '*');
-            return new Response(upstream.body, { status: 200, headers: streamHeaders });
+            return new Response(request.method === 'HEAD' ? null : upstream.body, {
+                status: upstream.status || 200,
+                headers: streamHeaders,
+            });
         }
 
         // --- 文本类内容：读取时限制大小 ---
