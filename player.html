@@ -76,6 +76,14 @@
                     <div class="error-icon">⚠️</div>
                     <div id="error-message">视频加载失败</div>
                     <div class="error-message-sub">请尝试其他视频源或稍后重试</div>
+                    <div class="error-actions">
+                        <button id="retryButton" type="button" class="error-action-btn primary">重试</button>
+                        <button id="errorSwitchSourceBtn" type="button" class="error-action-btn" onclick="showSwitchResourceModal()">换源</button>
+                    </div>
+                </div>
+                <div class="buffering-indicator" id="bufferingIndicator">
+                    <div class="buffering-spinner"></div>
+                    <span>缓冲中…</span>
                 </div>
             </div>
         </div>

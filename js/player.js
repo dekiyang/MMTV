@@ -109,6 +109,14 @@ const LAST_GOOD_SOURCE_KEY = 'lastGoodPlaybackSource';
 const LAST_GOOD_SOURCE_MAX = 50;
 // 自动换源状态：一次播放尝试内最多自动切换 MAX_AUTO_FALLBACK 次，避免来回跳
 const MAX_AUTO_FALLBACK = 2;
+// 自动换源的失败原因 → 错误分级（决定错误层的图标与补充说明）
+const FAILURE_LEVELS = {
+    '网络错误': 'network',
+    '解码错误': 'media',
+    '首屏加载超时': 'timeout',
+    '播放错误': 'unknown',
+    '播放器错误': 'unknown'
+};
 let autoFallbackAttempts = 0;
 let autoFallbackInProgress = false;
 let autoFallbackTried = [];
@@ -177,7 +185,7 @@ function initializePageContent() {
                 // 替换当前URL
                 window.history.replaceState({}, '', url);
             } else {
-                showError('历史记录链接无效，请返回首页重新访问');
+                showError('历史记录链接无效，请返回首页重新访问', { level: 'source', retry: false });
             }
         } catch (e) {
         }
@@ -246,9 +254,17 @@ function initializePageContent() {
 
     // 初始化播放器
     if (videoUrl) {
+        // 首屏先给出加载占位：Artplayer 接管容器后静态占位会被清空
+        showPlayerLoading('正在加载视频...');
         initPlayer(videoUrl);
     } else {
-        showError('无效的视频链接');
+        showError('无效的视频链接', { level: 'source', retry: false });
+    }
+
+    // 错误层的重试入口
+    const retryButton = document.getElementById('retryButton');
+    if (retryButton) {
+        retryButton.addEventListener('click', retryCurrentPlayback);
     }
 
     // 渲染源信息
@@ -558,6 +574,10 @@ async function initPlayer(videoUrl) {
         art = null;
     }
 
+    // 旧实例的缓冲提示不会自动收起，重建时先复位
+    const bufferingIndicator = document.getElementById('bufferingIndicator');
+    if (bufferingIndicator) bufferingIndicator.classList.remove('is-visible');
+
     // 配置HLS.js选项
     // 调优原则：先起播，再升档。起始清晰度交给 ABR（startLevel: -1），
     // 不再指定某个固定码率子流，避免一上来就拉最高清晰度的分片拖慢首屏。
@@ -780,7 +800,8 @@ async function initPlayer(videoUrl) {
                         // 仅在多次恢复尝试后显示错误
                         if (errorCount > 3 && !errorDisplayed) {
                             errorDisplayed = true;
-                            showError('视频加载失败，可能是格式不兼容或源不可用');
+                            const described = describeHlsError(data);
+                            showError(described.message, { level: described.level });
                         }
                         scheduleSourceFallback('播放错误', 3000, playbackStarted);
                     }
@@ -802,6 +823,8 @@ async function initPlayer(videoUrl) {
     // 套用记忆的倍速，并开始监听音量 / 静音 / 倍速变化
     applyPlayerPrefs();
     setupPlayerPreferenceTracking();
+    // 播放中的缓冲提示（等待数据超过 500ms 才显示）
+    setupBufferingIndicator();
 
     // artplayer 没有 'fullscreenWeb:enter', 'fullscreenWeb:exit' 等事件
     // 所以原控制栏隐藏代码并没有起作用
@@ -952,7 +975,8 @@ async function initPlayer(videoUrl) {
             return;
         }
 
-        showError('视频播放失败: ' + (error.message || '未知错误'));
+        const described = describeVideoError(error);
+        showError(described.message, { level: described.level, force: true });
     });
 
     // 添加移动端长按三倍速播放功能
@@ -1069,18 +1093,135 @@ function filterAdsFromM3U8(m3u8Content, strictMode = false) {
 }
 
 
+// 错误分级：图标 + 补充说明，避免所有失败都只显示同一句话
+const ERROR_HINTS = {
+    network: { icon: '🌐', sub: '网络不通或片源拒绝访问，可重试或切换其它来源' },
+    timeout: { icon: '⏱️', sub: '片源响应超时，稍后重试或切换其它来源' },
+    media: { icon: '🎞️', sub: '视频解码失败，可能格式不兼容，建议切换其它来源' },
+    source: { icon: '📡', sub: '片源无响应或已失效，可重试或切换其它来源' },
+    unknown: { icon: '⚠️', sub: '请重试或切换其它来源' }
+};
+
 // 显示错误
-function showError(message) {
-    // 在视频已经播放的情况下不显示错误
-    if (art && art.video && art.video.currentTime > 1) {
+// options.level: network / timeout / media / source / unknown（决定图标与补充说明）
+// options.sub: 覆盖补充说明；options.retry=false 隐藏重试按钮；
+// options.force=true 时即使已经播过也显示（播放中途源失效属于此类）
+function showError(message, options = {}) {
+    // 在视频已经播放的情况下不显示错误（播放中途的致命错误用 force 强制展示）
+    if (!options.force && art && art.video && art.video.currentTime > 1) {
         return;
     }
     const loadingEl = document.getElementById('player-loading');
     if (loadingEl) loadingEl.style.display = 'none';
     const errorEl = document.getElementById('error');
     if (errorEl) errorEl.style.display = 'flex';
+    const hint = ERROR_HINTS[options.level] || ERROR_HINTS.unknown;
     const errorMsgEl = document.getElementById('error-message');
     if (errorMsgEl) errorMsgEl.textContent = message;
+    const errorIconEl = document.querySelector('#error .error-icon');
+    if (errorIconEl) errorIconEl.textContent = hint.icon;
+    const errorSubEl = document.querySelector('#error .error-message-sub');
+    if (errorSubEl) errorSubEl.textContent = options.sub || hint.sub;
+    const retryBtn = document.getElementById('retryButton');
+    if (retryBtn) retryBtn.style.display = (options.retry === false || !currentVideoUrl) ? 'none' : '';
+}
+
+function hideError() {
+    const errorEl = document.getElementById('error');
+    if (errorEl) errorEl.style.display = 'none';
+}
+
+// 把 <video> 的 MediaError / 异常信息翻译成分级错误
+function describeVideoError(error) {
+    const mediaError = (art && art.video && art.video.error) || (error && error.target && error.target.error);
+    const code = mediaError && mediaError.code;
+    const message = String((error && (error.message || error.name)) || (mediaError && mediaError.message) || '');
+
+    if (code === 2 || /net::ERR|NetworkError|Failed to fetch|Load failed/i.test(message)) {
+        return { level: 'network', message: '网络请求失败，片源无法访问' };
+    }
+    if (code === 3 || /decode|解码/i.test(message)) {
+        return { level: 'media', message: '视频解码失败' };
+    }
+    if (code === 4 || /not supported|不支持/i.test(message)) {
+        return { level: 'media', message: '当前视频格式不受支持' };
+    }
+    if (code === 1 || /abort/i.test(message)) {
+        return { level: 'source', message: '播放被中断' };
+    }
+    return { level: 'unknown', message: message || '视频播放失败' };
+}
+
+// 把 hls.js 的致命错误翻译成分级错误
+function describeHlsError(data) {
+    const details = (data && data.details) || '';
+    if (/TimeOut|Timeout/i.test(details)) {
+        return { level: 'timeout', message: '片源响应超时' };
+    }
+    if (/manifestLoadError|manifestParsingError|levelLoadError|levelParsingError/i.test(details)) {
+        return { level: 'source', message: '片源清单加载失败，可能已失效' };
+    }
+    if (/fragLoadError|fragLoadingError|fragParsingError/i.test(details)) {
+        return { level: 'network', message: '视频分片加载失败' };
+    }
+    if (/bufferAppendError|bufferAppendFail|bufferStalledError|bufferSeekOverHole/i.test(details)) {
+        return { level: 'media', message: '视频解码或缓冲异常' };
+    }
+    if (data && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        return { level: 'network', message: '网络错误，片源不可达' };
+    }
+    if (data && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+        return { level: 'media', message: '媒体解码错误' };
+    }
+    return { level: 'unknown', message: '视频加载失败' };
+}
+
+// 重试当前来源：保留出错前的播放位置，重建播放器
+function retryCurrentPlayback() {
+    if (!currentVideoUrl) {
+        showError('没有可重试的播放地址', { level: 'source', retry: false });
+        return;
+    }
+    const video = art && art.video;
+    const currentPosition = video && Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const saved = readSavedProgress();
+    const resumePosition = currentPosition > 10 ? currentPosition : (saved && saved.position > 10 ? saved.position : 0);
+
+    hideError();
+    resetPlaybackRecovery(); // 手动重试算一次新的播放尝试
+    pendingSeekPosition = resumePosition;
+    pendingResumeSeek = 0;
+    pendingResumeSeekAttempts = 0;
+    progressSaveSuspended = true;
+    showPlayerLoading('正在重试...');
+    initPlayer(currentVideoUrl);
+}
+
+// 缓冲提示：播放中等待数据时显示「缓冲中」，恢复播放即隐藏
+function setupBufferingIndicator() {
+    const indicator = document.getElementById('bufferingIndicator');
+    if (!indicator || !art || !art.video) return;
+    const video = art.video;
+    if (video.dataset.bufferingBound === '1') return;
+    video.dataset.bufferingBound = '1';
+
+    let showTimer = null;
+    const hide = () => {
+        clearTimeout(showTimer);
+        showTimer = null;
+        indicator.classList.remove('is-visible');
+    };
+    const scheduleShow = () => {
+        if (showTimer) return;
+        showTimer = setTimeout(() => {
+            showTimer = null;
+            // 确实在等数据时才提示，避免暂停或正常播放误报
+            if (!video.paused && video.readyState < 3) indicator.classList.add('is-visible');
+        }, 500);
+    };
+
+    ['waiting', 'stalled', 'seeking'].forEach((eventName) => video.addEventListener(eventName, scheduleShow));
+    ['playing', 'canplay', 'pause', 'ended', 'error'].forEach((eventName) => video.addEventListener(eventName, hide));
 }
 
 // 更新集数信息
@@ -1893,22 +2034,6 @@ async function findNextPlayableSource() {
     return null;
 }
 
-// 错误层里的「换源重试」入口（沿用现有按钮样式）
-function showFallbackSwitchButton() {
-    const errorElement = document.getElementById('error');
-    if (!errorElement || document.getElementById('fallbackSwitchBtn')) return;
-    const button = document.createElement('button');
-    button.id = 'fallbackSwitchBtn';
-    button.type = 'button';
-    button.textContent = '换源重试';
-    button.className = 'mt-4 px-4 py-2 bg-[#222] hover:bg-[#333] border border-[#333] text-white rounded-lg transition-colors';
-    button.onclick = function () {
-        button.remove();
-        showSwitchResourceModal();
-    };
-    errorElement.appendChild(button);
-}
-
 // 播放致命错误：自动切换到下一个可用来源（一次播放尝试内最多 MAX_AUTO_FALLBACK 次）
 async function handlePlaybackFailure(reason) {
     if (autoFallbackInProgress || window.isSwitchingVideo) {
@@ -1919,10 +2044,16 @@ async function handlePlaybackFailure(reason) {
         autoFallbackTried.push(currentSource);
     }
 
+    const failureOptions = {
+        level: FAILURE_LEVELS[reason] || 'source',
+        sub: '已尝试自动换源仍未成功，可重试当前来源或手动换源',
+        force: true,
+    };
+    const failureMessage = reason ? `当前来源播放失败（${reason}）` : '当前来源播放失败';
+
     if (autoFallbackAttempts >= MAX_AUTO_FALLBACK) {
         showToast('自动换源未成功，请手动选择其它来源', 'error');
-        showError('当前来源播放失败，请换源重试');
-        showFallbackSwitchButton();
+        showError(failureMessage, failureOptions);
         return;
     }
 
@@ -1932,8 +2063,7 @@ async function handlePlaybackFailure(reason) {
         const next = await findNextPlayableSource();
         if (!next) {
             showToast('没有其它可用来源，请手动换源', 'error');
-            showError('当前来源播放失败，请换源重试');
-            showFallbackSwitchButton();
+            showError(failureMessage, failureOptions);
             return;
         }
         showToast(`当前来源播放失败（${reason}），已自动切换到「${getSourceDisplayName(next.sourceKey)}」`, 'warning');
@@ -1941,8 +2071,7 @@ async function handlePlaybackFailure(reason) {
     } catch (error) {
         console.error('自动换源失败:', error);
         showToast('自动换源失败，请手动选择其它来源', 'error');
-        showError('当前来源播放失败，请换源重试');
-        showFallbackSwitchButton();
+        showError(failureMessage, failureOptions);
     } finally {
         autoFallbackInProgress = false;
     }
