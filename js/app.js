@@ -671,8 +671,16 @@ async function search() {
             }
         });
 
-        // 对搜索结果进行排序：按名称优先，名称相同时按接口源排序
+        // 采集源会返回大量仅模糊命中的条目（例如只命中关键词里的一个字）。
+        // 先按标题/副标题是否命中关键词分组，再沿用名称、来源排序，
+        // 保证真正相关的结果排在前面，而不是被字母序里的无关条目顶掉。
+        const keyword = query.toLowerCase();
+        const relevanceRank = (item) =>
+            `${item.vod_name || ''}${item.vod_sub || ''}`.toLowerCase().includes(keyword) ? 0 : 1;
         allResults.sort((a, b) => {
+            const relevanceCompare = relevanceRank(a) - relevanceRank(b);
+            if (relevanceCompare !== 0) return relevanceCompare;
+
             // 首先按照视频名称排序
             const nameCompare = (a.vod_name || '').localeCompare(b.vod_name || '');
             if (nameCompare !== 0) return nameCompare;
