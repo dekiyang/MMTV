@@ -99,6 +99,7 @@ let playbackPrefsSaveTimer = null;
 let cancelLongPressSpeed = null; // 由 setupLongPressSpeedControl 注入，手势层占用触摸时取消长按
 let lastTouchGestureAt = 0; // 最近一次触摸手势时间，用于屏蔽随后浏览器补发的 dblclick
 let playerBrightness = 1; // 画面亮度（1 = 原始亮度），用视频滤镜实现
+let temporarySpeedBoost = false; // 长按三倍速的临时倍速，不能被记成用户的倍速偏好
 // 记住「上次成功播放」的来源：{ [视频标题]: { source, vodId, ts } }
 const LAST_GOOD_SOURCE_KEY = 'lastGoodPlaybackSource';
 const LAST_GOOD_SOURCE_MAX = 50;
@@ -496,10 +497,14 @@ function setupPlaybackPrefsPersistence(instance) {
         instance.playbackRate = playbackRate;
     }
 
-    const persist = () => savePlaybackPrefs({
-        muted: instance.muted,
-        playbackRate: video.playbackRate
-    });
+    const persist = () => {
+        // 长按三倍速只是临时加速，不写入用户偏好
+        if (temporarySpeedBoost) return;
+        savePlaybackPrefs({
+            muted: instance.muted,
+            playbackRate: video.playbackRate
+        });
+    };
     video.addEventListener('volumechange', persist);
     video.addEventListener('ratechange', persist);
 }
@@ -1652,16 +1657,22 @@ function setupLongPressSpeedControl() {
     let originalPlaybackRate = 1.0;
     let isLongPress = false;
 
+    // 结束临时加速：恢复用户自己的倍速，并解除「不记录偏好」的标记
+    function endSpeedBoost() {
+        if (!isLongPress) return false;
+        art.video.playbackRate = originalPlaybackRate;
+        isLongPress = false;
+        temporarySpeedBoost = false;
+        return true;
+    }
+
     // 手势层开始上下滑动时调用：立刻放弃长按计时，避免「滑一下音量」变成三倍速
     cancelLongPressSpeed = function () {
         if (longPressTimer) {
             clearTimeout(longPressTimer);
             longPressTimer = null;
         }
-        if (isLongPress) {
-            art.video.playbackRate = originalPlaybackRate;
-            isLongPress = false;
-        }
+        endSpeedBoost();
     };
 
     // 显示快速提示
@@ -1704,9 +1715,10 @@ function setupLongPressSpeedControl() {
                 return;
             }
 
-            // 长按超过500ms，设置为3倍速
+            // 长按超过500ms，设置为3倍速（临时加速，不作为用户的倍速偏好保存）
             art.video.playbackRate = 3.0;
             isLongPress = true;
+            temporarySpeedBoost = true;
             showSpeedHint(3.0);
 
             // 只在确认为长按时阻止默认行为
@@ -1723,9 +1735,7 @@ function setupLongPressSpeedControl() {
         }
 
         // 如果是长按状态，恢复原始播放速度
-        if (isLongPress) {
-            art.video.playbackRate = originalPlaybackRate;
-            isLongPress = false;
+        if (endSpeedBoost()) {
             showSpeedHint(originalPlaybackRate);
 
             // 阻止长按后的点击事件
@@ -1743,10 +1753,7 @@ function setupLongPressSpeedControl() {
         }
 
         // 如果是长按状态，恢复原始播放速度
-        if (isLongPress) {
-            art.video.playbackRate = originalPlaybackRate;
-            isLongPress = false;
-        }
+        endSpeedBoost();
     });
 
     // 触摸移动事件 - 防止在长按时触发页面滚动
@@ -1758,10 +1765,7 @@ function setupLongPressSpeedControl() {
 
     // 视频暂停时取消长按状态
     art.video.addEventListener('pause', function () {
-        if (isLongPress) {
-            art.video.playbackRate = originalPlaybackRate;
-            isLongPress = false;
-        }
+        endSpeedBoost();
 
         if (longPressTimer) {
             clearTimeout(longPressTimer);
