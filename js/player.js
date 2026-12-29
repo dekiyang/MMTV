@@ -430,30 +430,48 @@ async function initPlayer(videoUrl) {
     }
 
     // 配置HLS.js选项
+    // 调优原则：先起播，再升档。起始清晰度交给 ABR（startLevel: -1），
+    // 不再指定某个固定码率子流，避免一上来就拉最高清晰度的分片拖慢首屏。
     const hlsConfig = {
         debug: false,
         loader: adFilteringEnabled ? CustomHlsJsLoader : Hls.DefaultConfig.loader,
         enableWorker: true,
         lowLatencyMode: false,
-        backBufferLength: 90,
-        maxBufferLength: 30,
+
+        // --- 自适应码率（ABR） ---
+        // -1 = 起始清晰度由 ABR 依据带宽估算自动决定；播放中继续按带宽升降档
+        startLevel: -1,
+        // 起步带宽估算保持保守，让首屏先出画面，再依靠 ABR 逐步升到高码率
+        abrEwmaDefaultEstimate: 500000,
+        abrBandWidthFactor: 0.9,
+        abrBandWidthUpFactor: 0.7,
+        abrMaxWithRealBitrate: true,
+
+        // --- 起播与缓冲 ---
+        // 首个分片提前预取，配合较短的起播缓冲换取更快的首帧
+        startFragPrefetch: true,
+        maxBufferLength: 24,
         maxMaxBufferLength: 60,
         maxBufferSize: 30 * 1000 * 1000,
         maxBufferHole: 0.5,
-        fragLoadingMaxRetry: 6,
-        fragLoadingMaxRetryTimeout: 64000,
-        fragLoadingRetryDelay: 1000,
+        // 回看缓冲从 90s 收到 30s，降低长视频的内存与解码压力（卡顿诱因之一）
+        backBufferLength: 30,
+
+        // --- 超时与重试 ---
+        // 清单/子列表拉取失败要尽快暴露，交给上层换源，而不是长时间空等
+        manifestLoadingTimeOut: 8000,
         manifestLoadingMaxRetry: 3,
-        manifestLoadingRetryDelay: 1000,
-        levelLoadingMaxRetry: 4,
-        levelLoadingRetryDelay: 1000,
-        startLevel: -1,
-        abrEwmaDefaultEstimate: 500000,
-        abrBandWidthFactor: 0.95,
-        abrBandWidthUpFactor: 0.7,
-        abrMaxWithRealBitrate: true,
+        manifestLoadingRetryDelay: 500,
+        levelLoadingTimeOut: 8000,
+        levelLoadingMaxRetry: 3,
+        levelLoadingRetryDelay: 500,
+        fragLoadingTimeOut: 20000,
+        fragLoadingMaxRetry: 6,
+        fragLoadingMaxRetryTimeout: 32000,
+        fragLoadingRetryDelay: 500,
+        appendErrorMaxRetry: 5,
+
         stretchShortVideoTrack: true,
-        appendErrorMaxRetry: 5,  // 增加尝试次数
         liveSyncDurationCount: 3,
         liveDurationInfinity: false
     };
