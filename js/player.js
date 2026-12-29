@@ -91,6 +91,17 @@ let shortcutHintTimeout = null; // 用于控制快捷键提示显示时间
 let adFilteringEnabled = true; // 默认开启广告过滤
 let progressSaveInterval = null; // 定期保存进度的计时器
 let currentVideoUrl = ''; // 记录当前实际的视频URL
+let pendingSeekPosition = 0; // 换源后待恢复的播放位置（秒）
+// 记住「上次成功播放」的来源：{ [视频标题]: { source, vodId, ts } }
+const LAST_GOOD_SOURCE_KEY = 'lastGoodPlaybackSource';
+const LAST_GOOD_SOURCE_MAX = 50;
+// 自动换源状态：一次播放尝试内最多自动切换 MAX_AUTO_FALLBACK 次，避免来回跳
+const MAX_AUTO_FALLBACK = 2;
+let autoFallbackAttempts = 0;
+let autoFallbackInProgress = false;
+let autoFallbackTried = [];
+// 每次重建播放器自增：旧的播放实例发出的延迟回调据此丢弃，避免换源后又被上一次的错误拖走
+let playbackGeneration = 0;
 const isWebkit = (typeof window.webkitConvertPointFromNodeToPage === 'function')
 Artplayer.FULLSCREEN_WEB_IN_BODY = true;
 
@@ -423,6 +434,10 @@ async function initPlayer(videoUrl) {
     // 实际交给播放器的地址：开关关闭时与 videoUrl 完全相同
     const playbackUrl = await resolvePlaybackUrl(videoUrl);
 
+    // 新的播放实例：旧实例的延迟回调（换源/看门狗）会因代次不匹配而被丢弃
+    playbackGeneration++;
+    const generation = playbackGeneration;
+
     // 销毁旧实例
     if (art) {
         art.destroy();
@@ -532,12 +547,43 @@ async function initPlayer(videoUrl) {
                 let playbackStarted = false;
                 // 跟踪视频是否出现bufferAppendError
                 let bufferAppendErrorCount = 0;
+                // 致命错误计数：用于区分「还能自愈」与「该换源了」
+                let fatalNetworkErrors = 0;
+                let fatalMediaErrors = 0;
+                let fallbackScheduled = false;
+
+                // 延迟触发自动换源：给 hls.js 一点自愈时间，期间恢复播放就放弃换源
+                // allowDuringPlayback = true 用于「播放中途源失效」，恢复出进度也会放弃
+                function scheduleSourceFallback(reason, delay = 4000, allowDuringPlayback = false) {
+                    if (fallbackScheduled) {
+                        return;
+                    }
+                    fallbackScheduled = true;
+                    const timeAtSchedule = video.currentTime;
+                    setTimeout(() => {
+                        fallbackScheduled = false;
+                        // 播放器已被重建（用户换源/自动换源）：这次错误属于旧实例，丢弃
+                        if (generation !== playbackGeneration) {
+                            return;
+                        }
+                        if (allowDuringPlayback) {
+                            if (video.currentTime - timeAtSchedule > 1) {
+                                return;
+                            }
+                        } else if (playbackStarted || video.currentTime > 1) {
+                            return;
+                        }
+                        handlePlaybackFailure(reason);
+                    }, delay);
+                }
 
                 // 监听视频播放事件
                 video.addEventListener('playing', function () {
                     playbackStarted = true;
                     document.getElementById('player-loading').style.display = 'none';
                     document.getElementById('error').style.display = 'none';
+                    // 真正播出画面后，把这个来源记为「上次成功来源」
+                    rememberGoodSource(getCurrentSourceKey(), getCurrentVodId());
                 });
 
                 // 监听视频进度事件
@@ -588,24 +634,41 @@ async function initPlayer(videoUrl) {
                         }
                     }
 
-                    // 如果是致命错误，且视频未播放
-                    if (data.fatal && !playbackStarted) {
-                        // 尝试恢复错误
-                        switch (data.type) {
-                            case Hls.ErrorTypes.NETWORK_ERROR:
-                                hls.startLoad();
-                                break;
-                            case Hls.ErrorTypes.MEDIA_ERROR:
-                                hls.recoverMediaError();
-                                break;
-                            default:
-                                // 仅在多次恢复尝试后显示错误
-                                if (errorCount > 3 && !errorDisplayed) {
-                                    errorDisplayed = true;
-                                    showError('视频加载失败，可能是格式不兼容或源不可用');
-                                }
-                                break;
+                    // 非致命错误交给 hls.js 自身的重试逻辑
+                    if (!data.fatal) {
+                        return;
+                    }
+
+                    // 致命错误：先就地重试一两次，仍失败则自动换源
+                    if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                        fatalNetworkErrors++;
+                        if (!playbackStarted && fatalNetworkErrors <= 2) {
+                            hls.startLoad();
+                            // 自愈没有起色就换源（6s 后仍在原地则触发，恢复播放则自动放弃）
+                            scheduleSourceFallback('网络错误', 6000);
+                        } else if (!playbackStarted) {
+                            scheduleSourceFallback('网络错误');
+                        } else {
+                            // 播放中途源失效：给 3s 自愈窗口，仍无进度就换源并接着当前进度播
+                            scheduleSourceFallback('网络错误', 3000, true);
                         }
+                    } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                        fatalMediaErrors++;
+                        if (!playbackStarted && fatalMediaErrors <= 2) {
+                            hls.recoverMediaError();
+                            scheduleSourceFallback('解码错误', 6000);
+                        } else if (!playbackStarted) {
+                            scheduleSourceFallback('解码错误');
+                        } else {
+                            scheduleSourceFallback('解码错误', 3000, true);
+                        }
+                    } else {
+                        // 仅在多次恢复尝试后显示错误
+                        if (errorCount > 3 && !errorDisplayed) {
+                            errorDisplayed = true;
+                            showError('视频加载失败，可能是格式不兼容或源不可用');
+                        }
+                        scheduleSourceFallback('播放错误', 3000, playbackStarted);
                     }
                 });
 
@@ -691,11 +754,17 @@ async function initPlayer(videoUrl) {
     art.on('video:loadedmetadata', function() {
         document.getElementById('player-loading').style.display = 'none';
         videoHasEnded = false; // 视频加载时重置结束标志
+        // 换源保留进度：优先级高于 URL / localStorage 中记录的进度
+        const resumeFromSwitch = pendingSeekPosition;
+        pendingSeekPosition = 0;
         // 优先使用URL传递的position参数
         const urlParams = new URLSearchParams(window.location.search);
         const savedPosition = parseInt(urlParams.get('position') || '0');
 
-        if (savedPosition > 10 && savedPosition < art.duration - 2) {
+        if (resumeFromSwitch > 10 && resumeFromSwitch < art.duration - 2) {
+            art.currentTime = resumeFromSwitch;
+            showPositionRestoreHint(resumeFromSwitch);
+        } else if (savedPosition > 10 && savedPosition < art.duration - 2) {
             // 如果URL中有有效的播放位置参数，直接使用它
             art.currentTime = savedPosition;
             showPositionRestoreHint(savedPosition);
@@ -742,6 +811,17 @@ async function initPlayer(videoUrl) {
         loadingElements.forEach(el => {
             if (el) el.style.display = 'none';
         });
+
+        // 还有候选来源时先自动换源，避免用户手动退出重选
+        if (getFallbackCandidateKeys().length > 0 && autoFallbackAttempts < MAX_AUTO_FALLBACK) {
+            showToast('播放出错，正在尝试其它来源...', 'warning');
+            setTimeout(() => {
+                if (generation === playbackGeneration) {
+                    handlePlaybackFailure('播放器错误');
+                }
+            }, 1200);
+            return;
+        }
 
         showError('视频播放失败: ' + (error.message || '未知错误'));
     });
@@ -795,6 +875,24 @@ async function initPlayer(videoUrl) {
             `;
         }
     }, 10000);
+
+    // 首屏看门狗：20s 还没出画面就认为该源不可用，自动换源
+    setTimeout(function () {
+        if (generation !== playbackGeneration) {
+            return;
+        }
+        if (window.isSwitchingVideo || !art || !art.video) {
+            return;
+        }
+        // 已经有画面，或已经缓冲到数据（可能只是自动播放被浏览器拦截），都不算失败
+        if (art.video.currentTime > 0) {
+            return;
+        }
+        if (art.video.buffered.length > 0 && art.video.buffered.end(0) > 1) {
+            return;
+        }
+        handlePlaybackFailure('首屏加载超时');
+    }, 20000);
 }
 
 // 自定义M3U8 Loader用于过滤广告
@@ -961,6 +1059,8 @@ async function playEpisode(index) {
     currentEpisodeIndex = index;
     currentVideoUrl = url;
     videoHasEnded = false; // 重置视频结束标志
+    pendingSeekPosition = 0; // 换集不沿用换源时的待恢复进度
+    resetPlaybackRecovery(); // 换集属于新的播放尝试
 
     clearVideoProgress();
 
@@ -1471,6 +1571,196 @@ function closeEmbeddedPlayer() {
     return false;
 }
 
+// =================================
+// ========= 来源（换源）管理 ======
+// =================================
+
+// 当前 URL 中的来源标识（采集源代码，如 zy360 / custom_0）
+function getCurrentSourceKey() {
+    return new URLSearchParams(window.location.search).get('source') || '';
+}
+
+// 当前 URL 中的视频 ID（同一部剧在不同采集源下 ID 不同）
+function getCurrentVodId() {
+    return new URLSearchParams(window.location.search).get('id') || '';
+}
+
+// 自定义源配置：player 页面没有加载 app.js，这里直接读 localStorage，
+// 不能用 app.js 里的 getCustomApiInfo（会 ReferenceError）
+function resolveCustomApi(sourceKey) {
+    if (!sourceKey || !sourceKey.startsWith('custom_')) return null;
+    const index = parseInt(sourceKey.replace('custom_', ''), 10);
+    if (!Number.isInteger(index)) return null;
+    const list = JSON.parse(localStorage.getItem('customAPIs') || '[]');
+    return list[index] || null;
+}
+
+// 来源展示名：内置源查 API_SITES，自定义源查 customAPIs
+function getSourceDisplayName(sourceKey) {
+    if (!sourceKey) return '未知来源';
+    if (API_SITES[sourceKey]) return API_SITES[sourceKey].name;
+    const customApi = resolveCustomApi(sourceKey);
+    if (customApi) return customApi.name || '自定义资源';
+    return sourceKey;
+}
+
+// 读取 / 记录「上次成功播放」的来源，用于换源列表排序与自动换源优先尝试
+function readLastGoodSources() {
+    try {
+        const memory = JSON.parse(localStorage.getItem(LAST_GOOD_SOURCE_KEY) || '{}');
+        return memory && typeof memory === 'object' ? memory : {};
+    } catch (e) {
+        return {};
+    }
+}
+
+function rememberGoodSource(sourceKey, vodId) {
+    if (!sourceKey) return;
+    try {
+        const memory = readLastGoodSources();
+        memory[currentVideoTitle] = { source: sourceKey, vodId: vodId || '', ts: Date.now() };
+        // 控制体积：只保留最近使用的若干条
+        const entries = Object.entries(memory).sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0));
+        localStorage.setItem(LAST_GOOD_SOURCE_KEY, JSON.stringify(Object.fromEntries(entries.slice(0, LAST_GOOD_SOURCE_MAX))));
+    } catch (e) {
+    }
+}
+
+function getLastGoodSource(title = currentVideoTitle) {
+    const memory = readLastGoodSources();
+    return memory[title] || null;
+}
+
+// 构建 /api/detail 的来源参数（内置源与自定义源参数不同）
+function buildDetailApiParams(sourceKey) {
+    const customApi = resolveCustomApi(sourceKey);
+    if (sourceKey.startsWith('custom_')) {
+        if (!customApi) return null;
+        return customApi.detail
+            ? '&customApi=' + encodeURIComponent(customApi.url) + '&customDetail=' + encodeURIComponent(customApi.detail) + '&source=custom'
+            : '&customApi=' + encodeURIComponent(customApi.url) + '&source=custom';
+    }
+    return '&source=' + sourceKey;
+}
+
+// 拉取某个来源下这部剧的播放列表（换源与自动换源共用）
+async function fetchSourceDetail(sourceKey, vodId) {
+    const apiParams = buildDetailApiParams(sourceKey);
+    if (apiParams === null) throw new Error('API配置无效');
+    const response = await fetch(`/api/detail?id=${encodeURIComponent(vodId)}${apiParams}&_t=${Date.now()}`);
+    if (!response.ok) throw new Error('详情请求失败');
+    const data = await response.json();
+    if (!data || !data.episodes || data.episodes.length === 0) throw new Error('无播放源');
+    return { episodes: data.episodes, vodName: data.vod_name || '' };
+}
+
+// =================================
+// ========= 自动换源 ===============
+// =================================
+
+// 重置自动换源状态（换集 / 用户手动换源 / 打开页面都算一次新的播放尝试）
+function resetPlaybackRecovery() {
+    autoFallbackAttempts = 0;
+    autoFallbackInProgress = false;
+    autoFallbackTried = [];
+}
+
+// 候选来源：上次成功来源优先，其余按已选顺序；跳过当前源与已试过的
+function getFallbackCandidateKeys() {
+    const current = getCurrentSourceKey();
+    const pool = [...new Set(selectedAPIs)].filter((key) => (
+        key && key !== current && !autoFallbackTried.includes(key) && Boolean(API_SITES[key] || resolveCustomApi(key))
+    ));
+    const lastGood = getLastGoodSource();
+    if (lastGood && pool.includes(lastGood.source)) {
+        return [lastGood.source, ...pool.filter((key) => key !== lastGood.source)];
+    }
+    return pool;
+}
+
+// 找到下一个能取到播放地址的来源
+async function findNextPlayableSource() {
+    const targetIndex = currentEpisodeIndex;
+    const resumePosition = getCurrentPlaybackPosition();
+    for (const sourceKey of getFallbackCandidateKeys()) {
+        autoFallbackTried.push(sourceKey);
+        try {
+            const results = await searchByAPIAndKeyWord(sourceKey, currentVideoTitle);
+            if (!results || results.length === 0) continue;
+            const match = results.find((item) => item.vod_name === currentVideoTitle) || results[0];
+            if (!match) continue;
+            const detail = await fetchSourceDetail(sourceKey, match.vod_id);
+            const index = Math.max(0, Math.min(targetIndex, detail.episodes.length - 1));
+            return {
+                sourceKey,
+                vodId: match.vod_id,
+                title: detail.vodName || currentVideoTitle,
+                episodes: detail.episodes,
+                index,
+                position: resumePosition,
+            };
+        } catch (e) {
+            // 该来源不可用，继续尝试下一个
+        }
+    }
+    return null;
+}
+
+// 错误层里的「换源重试」入口（沿用现有按钮样式）
+function showFallbackSwitchButton() {
+    const errorElement = document.getElementById('error');
+    if (!errorElement || document.getElementById('fallbackSwitchBtn')) return;
+    const button = document.createElement('button');
+    button.id = 'fallbackSwitchBtn';
+    button.type = 'button';
+    button.textContent = '换源重试';
+    button.className = 'mt-4 px-4 py-2 bg-[#222] hover:bg-[#333] border border-[#333] text-white rounded-lg transition-colors';
+    button.onclick = function () {
+        button.remove();
+        showSwitchResourceModal();
+    };
+    errorElement.appendChild(button);
+}
+
+// 播放致命错误：自动切换到下一个可用来源（一次播放尝试内最多 MAX_AUTO_FALLBACK 次）
+async function handlePlaybackFailure(reason) {
+    if (autoFallbackInProgress || window.isSwitchingVideo) {
+        return;
+    }
+    const currentSource = getCurrentSourceKey();
+    if (!autoFallbackTried.includes(currentSource)) {
+        autoFallbackTried.push(currentSource);
+    }
+
+    if (autoFallbackAttempts >= MAX_AUTO_FALLBACK) {
+        showToast('自动换源未成功，请手动选择其它来源', 'error');
+        showError('当前来源播放失败，请换源重试');
+        showFallbackSwitchButton();
+        return;
+    }
+
+    autoFallbackInProgress = true;
+    autoFallbackAttempts++;
+    try {
+        const next = await findNextPlayableSource();
+        if (!next) {
+            showToast('没有其它可用来源，请手动换源', 'error');
+            showError('当前来源播放失败，请换源重试');
+            showFallbackSwitchButton();
+            return;
+        }
+        showToast(`当前来源播放失败（${reason}），已自动切换到「${getSourceDisplayName(next.sourceKey)}」`, 'warning');
+        applySourceSwitch({ ...next, keepFallbackState: true });
+    } catch (error) {
+        console.error('自动换源失败:', error);
+        showToast('自动换源失败，请手动选择其它来源', 'error');
+        showError('当前来源播放失败，请换源重试');
+        showFallbackSwitchButton();
+    } finally {
+        autoFallbackInProgress = false;
+    }
+}
+
 function renderResourceInfoBar() {
     // 获取容器元素
     const container = document.getElementById('resourceInfoBarContainer');
@@ -1478,48 +1768,17 @@ function renderResourceInfoBar() {
         console.error('找不到资源信息卡片容器');
         return;
     }
-    
-    // 获取当前视频 source_code
-    const urlParams = new URLSearchParams(window.location.search);
-    const currentSource = urlParams.get('source') || '';
-    
-    // 显示临时加载状态
-    container.innerHTML = `
-      <div class="resource-info-bar-left flex">
-        <span>加载中...</span>
-        <span class="resource-info-bar-videos">-</span>
-      </div>
-      <button class="resource-switch-btn flex" id="switchResourceBtn" onclick="showSwitchResourceModal()">
-        <span class="resource-switch-icon">
-          <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 4v16m0 0l-6-6m6 6l6-6" stroke="#a67c2d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-        </span>
-        切换资源
-      </button>
-    `;
-
-    // 查找当前源名称，从 API_SITES 和 custom_api 中查找即可
-    let resourceName = currentSource
-    if (currentSource && API_SITES[currentSource]) {
-        resourceName = API_SITES[currentSource].name;
-    }
-    if (resourceName === currentSource) {
-        const customAPIs = JSON.parse(localStorage.getItem('customAPIs') || '[]');
-        const customIndex = parseInt(currentSource.replace('custom_', ''), 10);
-        if (customAPIs[customIndex]) {
-            resourceName = customAPIs[customIndex].name || '自定义资源';
-        }
-    }
 
     container.innerHTML = `
       <div class="resource-info-bar-left flex">
-        <span>${resourceName}</span>
+        <span>${getSourceDisplayName(getCurrentSourceKey())}</span>
         <span class="resource-info-bar-videos">${currentEpisodes.length} 个视频</span>
       </div>
       <button class="resource-switch-btn flex" id="switchResourceBtn" onclick="showSwitchResourceModal()">
         <span class="resource-switch-icon">
           <svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M12 4v16m0 0l-6-6m6 6l6-6" stroke="#a67c2d" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </span>
-        切换资源
+        换源
       </button>
     `;
 }
@@ -1528,24 +1787,13 @@ function renderResourceInfoBar() {
 async function testVideoSourceSpeed(sourceKey, vodId) {
     try {
         const startTime = performance.now();
-        
-        // 构建API参数
-        let apiParams = '';
-        if (sourceKey.startsWith('custom_')) {
-            const customIndex = sourceKey.replace('custom_', '');
-            const customApi = getCustomApiInfo(customIndex);
-            if (!customApi) {
-                return { speed: -1, error: 'API配置无效' };
-            }
-            if (customApi.detail) {
-                apiParams = '&customApi=' + encodeURIComponent(customApi.url) + '&customDetail=' + encodeURIComponent(customApi.detail) + '&source=custom';
-            } else {
-                apiParams = '&customApi=' + encodeURIComponent(customApi.url) + '&source=custom';
-            }
-        } else {
-            apiParams = '&source=' + sourceKey;
+
+        // 构建API参数（内置源 / 自定义源统一走 buildDetailApiParams）
+        const apiParams = buildDetailApiParams(sourceKey);
+        if (apiParams === null) {
+            return { speed: -1, error: 'API配置无效' };
         }
-        
+
         // 添加时间戳防止缓存
         const timestamp = new Date().getTime();
         const cacheBuster = `&_t=${timestamp}`;
@@ -1632,108 +1880,74 @@ function formatSpeedDisplay(speedResult) {
     return `<span class="${className}">${icon} ${speed}ms${note}</span>`;
 }
 
+// 换源弹窗：先出列表、再逐个回填测速结果，
+// 不再等所有来源测速完成才显示内容（切源体验的关键延迟点）
 async function showSwitchResourceModal() {
-    const urlParams = new URLSearchParams(window.location.search);
-    const currentSourceCode = urlParams.get('source');
-    const currentVideoId = urlParams.get('id');
-
     const modal = document.getElementById('modal');
     const modalTitle = document.getElementById('modalTitle');
     const modalContent = document.getElementById('modalContent');
+
+    const currentSourceCode = getCurrentSourceKey();
+    const lastGood = getLastGoodSource();
 
     modalTitle.innerHTML = `<span class="break-words">${currentVideoTitle}</span>`;
     modalContent.innerHTML = '<div style="text-align:center;padding:20px;color:#aaa;grid-column:1/-1;">正在加载资源列表...</div>';
     modal.classList.remove('hidden');
 
-    // 搜索
-    const resourceOptions = selectedAPIs.map((curr) => {
-        if (API_SITES[curr]) {
-            return { key: curr, name: API_SITES[curr].name };
-        }
-        const customIndex = parseInt(curr.replace('custom_', ''), 10);
-        if (customAPIs[customIndex]) {
-            return { key: curr, name: customAPIs[customIndex].name || '自定义资源' };
-        }
-        return { key: curr, name: '未知资源' };
-    });
-    let allResults = {};
-    await Promise.all(resourceOptions.map(async (opt) => {
-        let queryResult = await searchByAPIAndKeyWord(opt.key, currentVideoTitle);
-        if (queryResult.length == 0) {
-            return 
-        }
-        // 优先取完全同名资源，否则默认取第一个
-        let result = queryResult[0]
-        queryResult.forEach((res) => {
-            if (res.vod_name == currentVideoTitle) {
-                result = res;
-            }
-        })
-        allResults[opt.key] = result;
+    // 候选来源：已勾选的采集源（去重并过滤失效配置）
+    const candidateKeys = [...new Set(selectedAPIs)].filter((key) => Boolean(API_SITES[key] || resolveCustomApi(key)));
+    if (candidateKeys.length === 0) {
+        modalContent.innerHTML = '<div style="text-align:center;padding:20px;color:#aaa;">没有可用的视频源，请先在首页设置中勾选来源</div>';
+        return;
+    }
+
+    // 并发搜索各来源，优先取同名条目
+    const found = {};
+    await Promise.all(candidateKeys.map(async (key) => {
+        const results = await searchByAPIAndKeyWord(key, currentVideoTitle);
+        if (!results || results.length === 0) return;
+        found[key] = results.find((item) => item.vod_name === currentVideoTitle) || results[0];
     }));
 
-    // 更新状态显示：开始速率测试
-    modalContent.innerHTML = '<div style="text-align:center;padding:20px;color:#aaa;grid-column:1/-1;">正在测试各资源速率...</div>';
-
-    // 同时测试所有资源的速率
-    const speedResults = {};
-    await Promise.all(Object.entries(allResults).map(async ([sourceKey, result]) => {
-        if (result) {
-            speedResults[sourceKey] = await testVideoSourceSpeed(sourceKey, result.vod_id);
-        }
-    }));
-
-    // 对结果进行排序
-    const sortedResults = Object.entries(allResults).sort(([keyA, resultA], [keyB, resultB]) => {
-        // 当前播放的源放在最前面
-        const isCurrentA = String(keyA) === String(currentSourceCode) && String(resultA.vod_id) === String(currentVideoId);
-        const isCurrentB = String(keyB) === String(currentSourceCode) && String(resultB.vod_id) === String(currentVideoId);
-        
-        if (isCurrentA && !isCurrentB) return -1;
-        if (!isCurrentA && isCurrentB) return 1;
-        
-        // 其余按照速度排序，速度快的在前面（速度为-1表示失败，排到最后）
-        const speedA = speedResults[keyA]?.speed || 99999;
-        const speedB = speedResults[keyB]?.speed || 99999;
-        
-        if (speedA === -1 && speedB !== -1) return 1;
-        if (speedA !== -1 && speedB === -1) return -1;
-        if (speedA === -1 && speedB === -1) return 0;
-        
-        return speedA - speedB;
+    // 排序：当前来源 -> 上次成功来源 -> 其余（组内保持已选顺序）
+    const sorted = Object.entries(found).sort(([keyA], [keyB]) => {
+        const rank = (key) => (key === currentSourceCode ? 0 : (lastGood && key === lastGood.source ? 1 : 2));
+        return rank(keyA) - rank(keyB) || candidateKeys.indexOf(keyA) - candidateKeys.indexOf(keyB);
     });
 
-    // 渲染资源列表
+    if (sorted.length === 0) {
+        modalContent.innerHTML = '<div style="text-align:center;padding:20px;color:#aaa;">其它来源暂时没有找到这部剧，请稍后再试</div>';
+        return;
+    }
+
+    // 先渲染列表（测速位置显示占位），随后逐个回填
     let html = '<div class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4 p-4">';
-    
-    for (const [sourceKey, result] of sortedResults) {
-        if (!result) continue;
-        
-        // 修复 isCurrentSource 判断，确保类型一致
-        const isCurrentSource = String(sourceKey) === String(currentSourceCode) && String(result.vod_id) === String(currentVideoId);
-        const sourceName = resourceOptions.find(opt => opt.key === sourceKey)?.name || '未知资源';
-        const speedResult = speedResults[sourceKey] || { speed: -1, error: '未测试' };
-        
+
+    for (const [sourceKey, result] of sorted) {
+        const isCurrentSource = sourceKey === currentSourceCode;
+        const isLastGood = Boolean(lastGood && lastGood.source === sourceKey);
+        const sourceName = getSourceDisplayName(sourceKey);
+
         html += `
-            <div class="relative group ${isCurrentSource ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:scale-105 transition-transform'}" 
+            <div class="relative group ${isCurrentSource ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:scale-105 transition-transform'}"
                  ${!isCurrentSource ? `onclick="switchToResource('${sourceKey}', '${result.vod_id}')"` : ''}>
                 <div class="aspect-[2/3] rounded-lg overflow-hidden bg-gray-800 relative">
-                    <img src="${result.vod_pic}" 
+                    <img src="${result.vod_pic}"
                          alt="${result.vod_name}"
                          class="w-full h-full object-cover"
                          onerror="this.src='data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjNjY2IiBzdHJva2Utd2lkdGg9IjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+PHJlY3QgeD0iMyIgeT0iMyIgd2lkdGg9IjE4IiBoZWlnaHQ9IjE4IiByeD0iMiIgcnk9IjIiPjwvcmVjdD48cGF0aCBkPSJNMjEgMTV2NGEyIDIgMCAwIDEtMiAySDVhMiAyIDAgMCAxLTItMnYtNCI+PC9wYXRoPjxwb2x5bGluZSBwb2ludHM9IjE3IDggMTIgMyA3IDgiPjwvcG9seWxpbmU+PHBhdGggZD0iTTEyIDN2MTIiPjwvcGF0aD48L3N2Zz4='">
-                    
+
                     <!-- 速率显示在图片右上角 -->
-                    <div class="absolute top-1 right-1 speed-badge bg-black bg-opacity-75">
-                        ${formatSpeedDisplay(speedResult)}
+                    <div class="absolute top-1 right-1 speed-badge bg-black bg-opacity-75" id="speed-${sourceKey}">
+                        <span class="speed-indicator">测速中...</span>
                     </div>
                 </div>
                 <div class="mt-2">
                     <div class="text-xs font-medium text-gray-200 truncate">${result.vod_name}</div>
-                    <div class="text-[10px] text-gray-400 truncate">${sourceName}</div>
-                    <div class="text-[10px] text-gray-500 mt-1">
-                        ${speedResult.episodes ? `${speedResult.episodes}集` : ''}
+                    <div class="text-[10px] text-gray-400 truncate">
+                        ${sourceName}${isLastGood ? '<span class="text-emerald-400 ml-1">上次可用</span>' : ''}
                     </div>
+                    <div class="text-[10px] text-gray-500 mt-1" id="meta-${sourceKey}"></div>
                 </div>
                 ${isCurrentSource ? `
                     <div class="absolute inset-0 flex items-center justify-center">
@@ -1745,84 +1959,123 @@ async function showSwitchResourceModal() {
             </div>
         `;
     }
-    
+
     html += '</div>';
     modalContent.innerHTML = html;
+
+    // 逐源测速并回填徽标（不阻塞列表展示）
+    await Promise.all(sorted.map(async ([sourceKey, result]) => {
+        const speedResult = await testVideoSourceSpeed(sourceKey, result.vod_id);
+        const badge = document.getElementById(`speed-${sourceKey}`);
+        if (badge) badge.innerHTML = formatSpeedDisplay(speedResult);
+        const meta = document.getElementById(`meta-${sourceKey}`);
+        if (meta && speedResult.episodes) meta.textContent = `${speedResult.episodes}集`;
+    }));
 }
 
-// 切换资源的函数
-async function switchToResource(sourceKey, vodId) {
-    // 关闭模态框
-    document.getElementById('modal').classList.add('hidden');
-    
-    showLoading();
+// 当前播放位置（太靠前不必恢复）
+function getCurrentPlaybackPosition() {
+    if (!art || !art.video) return 0;
+    const position = art.video.currentTime;
+    return Number.isFinite(position) && position > 10 ? position : 0;
+}
+
+// 播放器加载遮罩（沿用原有 loading 样式）
+function showPlayerLoading(text = '正在加载视频...') {
+    const loadingElement = document.getElementById('player-loading');
+    if (!loadingElement) return;
+    loadingElement.style.display = 'flex';
+    loadingElement.innerHTML = `
+        <div class="loading-spinner"></div>
+        <div>${text}</div>
+    `;
+}
+
+// 原地应用新的来源：更新状态 / 地址栏 / 周边 UI，并重建播放器（不刷新页面）
+function applySourceSwitch({ sourceKey, vodId, title, episodes, index, position = 0, keepFallbackState = false }) {
+    const targetUrl = episodes[index];
+    if (!targetUrl) {
+        throw new Error('目标集数没有播放地址');
+    }
+
+    // 用户手动换源视为新的播放尝试；自动换源则要保留已尝试记录，避免来回跳
+    if (!keepFallbackState) {
+        resetPlaybackRecovery();
+    }
+
+    currentVideoTitle = title || currentVideoTitle;
+    currentEpisodes = episodes;
+    currentEpisodeIndex = index;
+    currentVideoUrl = targetUrl;
+    videoHasEnded = false;
+    pendingSeekPosition = position > 10 ? position : 0;
+
+    // 保存状态：刷新页面 / 返回后仍停留在新的来源
     try {
-        // 构建API参数
-        let apiParams = '';
-        
-        // 处理自定义API源
-        if (sourceKey.startsWith('custom_')) {
-            const customIndex = sourceKey.replace('custom_', '');
-            const customApi = getCustomApiInfo(customIndex);
-            if (!customApi) {
-                showToast('自定义API配置无效', 'error');
-                hideLoading();
-                return;
-            }
-            // 传递 detail 字段
-            if (customApi.detail) {
-                apiParams = '&customApi=' + encodeURIComponent(customApi.url) + '&customDetail=' + encodeURIComponent(customApi.detail) + '&source=custom';
-            } else {
-                apiParams = '&customApi=' + encodeURIComponent(customApi.url) + '&source=custom';
-            }
-        } else {
-            // 内置API
-            apiParams = '&source=' + sourceKey;
-        }
-        
-        // Add a timestamp to prevent caching
-        const timestamp = new Date().getTime();
-        const cacheBuster = `&_t=${timestamp}`;
-        const response = await fetch(`/api/detail?id=${encodeURIComponent(vodId)}${apiParams}${cacheBuster}`);
-        
-        const data = await response.json();
-        
-        if (!data.episodes || data.episodes.length === 0) {
-            showToast('未找到播放资源', 'error');
-            hideLoading();
-            return;
-        }
+        localStorage.setItem('currentVideoTitle', currentVideoTitle);
+        localStorage.setItem('currentEpisodes', JSON.stringify(currentEpisodes));
+        localStorage.setItem('currentEpisodeIndex', String(index));
+        localStorage.setItem('currentSourceCode', sourceKey);
+        localStorage.setItem('lastPlayTime', Date.now());
+    } catch (e) {
+        console.error('保存播放状态失败:', e);
+    }
 
-        // 获取当前播放的集数索引
-        const currentIndex = currentEpisodeIndex;
-        
-        // 确定要播放的集数索引
-        let targetIndex = 0;
-        if (currentIndex < data.episodes.length) {
-            // 如果当前集数在新资源中存在，则使用相同集数
-            targetIndex = currentIndex;
-        }
-        
-        // 获取目标集数的URL
-        const targetUrl = data.episodes[targetIndex];
-        
-        // 构建播放页面URL
-        const watchUrl = `player.html?id=${vodId}&source=${sourceKey}&url=${encodeURIComponent(targetUrl)}&index=${targetIndex}&title=${encodeURIComponent(currentVideoTitle)}`;
-        
-        // 保存当前状态到localStorage
-        try {
-            localStorage.setItem('currentVideoTitle', data.vod_name || '未知视频');
-            localStorage.setItem('currentEpisodes', JSON.stringify(data.episodes));
-            localStorage.setItem('currentEpisodeIndex', targetIndex);
-            localStorage.setItem('currentSourceCode', sourceKey);
-            localStorage.setItem('lastPlayTime', Date.now());
-        } catch (e) {
-            console.error('保存播放状态失败:', e);
-        }
+    // 地址栏同步（replaceState，不产生历史记录、不刷新）
+    const newUrl = new URL(window.location.href);
+    newUrl.searchParams.set('id', vodId || '');
+    newUrl.searchParams.set('source', sourceKey);
+    newUrl.searchParams.set('url', targetUrl);
+    newUrl.searchParams.set('index', String(index));
+    newUrl.searchParams.set('title', currentVideoTitle);
+    newUrl.searchParams.delete('position');
+    // 旧的集合参数会盖掉 localStorage 里的新集数列表，一并移除
+    newUrl.searchParams.delete('episodes');
+    window.history.replaceState({}, '', newUrl.toString());
 
-        // 跳转到播放页面
-        window.location.href = watchUrl;
-        
+    document.title = currentVideoTitle + ' - LibreTV播放器';
+    const titleElement = document.getElementById('videoTitle');
+    if (titleElement) titleElement.textContent = currentVideoTitle;
+
+    // 隐藏错误、显示加载，再重建播放器（旧 HLS 实例随之销毁）
+    const errorElement = document.getElementById('error');
+    if (errorElement) errorElement.style.display = 'none';
+    showPlayerLoading('正在切换来源...');
+    initPlayer(targetUrl);
+
+    // 周边 UI
+    renderResourceInfoBar();
+    updateEpisodeInfo();
+    updateButtonStates();
+    renderEpisodes();
+}
+
+// 切换来源：原地切换（不跳页），保留当前集数与播放位置
+async function switchToResource(sourceKey, vodId) {
+    const modal = document.getElementById('modal');
+    if (modal) modal.classList.add('hidden');
+
+    if (!sourceKey || sourceKey === getCurrentSourceKey()) {
+        return;
+    }
+
+    showLoading(`正在切换到「${getSourceDisplayName(sourceKey)}」...`);
+    try {
+        const detail = await fetchSourceDetail(sourceKey, vodId);
+        // 新来源集数可能少于当前集，越界时回落到最后一集
+        const targetIndex = Math.max(0, Math.min(currentEpisodeIndex, detail.episodes.length - 1));
+
+        applySourceSwitch({
+            sourceKey,
+            vodId,
+            title: detail.vodName || currentVideoTitle,
+            episodes: detail.episodes,
+            index: targetIndex,
+            // 集数不变时接着上次的进度播，避免用户重新找位置
+            position: targetIndex === currentEpisodeIndex ? getCurrentPlaybackPosition() : 0,
+        });
+
+        showToast(`已切换到「${getSourceDisplayName(sourceKey)}」`, 'success');
     } catch (error) {
         console.error('切换资源失败:', error);
         showToast('切换资源失败，请稍后重试', 'error');
