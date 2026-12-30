@@ -2,7 +2,7 @@
 
 // 豆瓣标签列表 - 修改为默认标签
 let defaultMovieTags = ['热门', '最新', '经典', '豆瓣高分', '冷门佳片', '华语', '欧美', '韩国', '日本', '动作', '喜剧', '日综', '爱情', '科幻', '悬疑', '恐怖', '治愈'];
-let defaultTvTags = ['热门', '美剧', '英剧', '韩剧', '日剧', '国产剧', '港剧', '日本动画', '综艺', '纪录片'];
+let defaultTvTags = ['热门', '最新', '美剧', '英剧', '韩剧', '日剧', '国产剧', '港剧', '日本动画', '综艺', '纪录片'];
 
 // 用户标签列表 - 存储用户实际使用的标签（包含保留的系统标签和用户添加的自定义标签）
 let movieTags = [];
@@ -423,7 +423,14 @@ function renderRecommend(tag, pageLimit, pageStart) {
     container.classList.add("relative");
     container.insertAdjacentHTML('beforeend', loadingOverlayHTML);
     
-    const target = `https://movie.douban.com/j/search_subjects?type=${doubanMovieTvCurrentSwitch}&tag=${tag}&sort=recommend&page_limit=${pageLimit}&page_start=${pageStart}`;
+    // 豆瓣 tv 的合法 tag 不含「最新」（实测 search_tags?type=tv 返回 热门/美剧/英剧/...），
+    // 直接用 tag=最新 会返回空。等价做法是保留合法的热门 tag、改用 sort=time（按上映时间最新排序）。
+    // 电影侧「最新」沿用既有 tag=最新&sort=recommend，不受影响。
+    const isLatestTv = doubanMovieTvCurrentSwitch === 'tv' && tag === '最新';
+    const requestTag = isLatestTv ? '热门' : tag;
+    const requestSort = isLatestTv ? 'time' : 'recommend';
+
+    const target = `https://movie.douban.com/j/search_subjects?type=${doubanMovieTvCurrentSwitch}&tag=${requestTag}&sort=${requestSort}&page_limit=${pageLimit}&page_start=${pageStart}`;
     
     // 使用通用请求函数
     fetchDoubanData(target)
