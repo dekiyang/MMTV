@@ -22,11 +22,19 @@
 // 最新版本：MMTV 仓库 main 分支的同一文件，仅用于提示是否有更新；获取不到时静默忽略
 const VERSION_CONFIG = {
     CURRENT: 'VERSION.txt',
-    LATEST_PROXY: 'https://ghfast.top/raw.githubusercontent.com/dekiyang/MMTV/main/VERSION.txt',
-    LATEST_DIRECT: 'https://raw.githubusercontent.com/dekiyang/MMTV/main/VERSION.txt',
     REPO_URL: 'https://github.com/dekiyang/MMTV',
-    FETCH_TIMEOUT: 1500
+    FETCH_TIMEOUT: 4000
 };
+
+// 最新版本拉取候选（按顺序尝试，任一成功即用，全部失败静默降级为 null）。
+// 纯数据常量、不依赖网络：原始源 → jsDelivr CDN → ghfast 代理兜底。
+// 线上曾因 ghfast.top 域名解析失败（ERR_NAME_NOT_RESOLVED）导致版本检测静默失效，
+// 因此把它降级为最后兜底，优先走更稳定的直连与 CDN。
+const VERSION_LATEST_CANDIDATES = [
+    'https://raw.githubusercontent.com/dekiyang/MMTV/main/VERSION.txt',
+    'https://cdn.jsdelivr.net/gh/dekiyang/MMTV@main/VERSION.txt',
+    'https://ghfast.top/raw.githubusercontent.com/dekiyang/MMTV/main/VERSION.txt'
+];
 
 // 获取版本信息
 async function fetchVersion(url, options = {}) {
@@ -37,22 +45,45 @@ async function fetchVersion(url, options = {}) {
     return await response.text();
 }
 
-// 获取最新版本，任何失败都返回 null（由调用方静默处理）
-async function fetchLatestVersion() {
-    try {
-        const proxyPromise = fetchVersion(VERSION_CONFIG.LATEST_PROXY);
-        const timeoutPromise = new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('版本检查超时')), VERSION_CONFIG.FETCH_TIMEOUT)
-        );
-        return await Promise.race([proxyPromise, timeoutPromise]);
-    } catch (error) {
+// 带超时的单次拉取：超时/非 2xx/网络错误都会 reject，由调用方逐个候选降级
+async function fetchVersionWithTimeout(url, timeoutMs = VERSION_CONFIG.FETCH_TIMEOUT) {
+    const fetchPromise = fetchVersion(url, { cache: 'no-store' });
+    const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('版本检查超时')), timeoutMs)
+    );
+    return await Promise.race([fetchPromise, timeoutPromise]);
+}
+
+// 版本号合法性校验：VERSION.txt 为 12 位数字时间戳（yyyyMMddhhmm），
+// 非法内容按失败处理（视为没拿到最新版本），避免展示误导。
+function isValidVersionText(text) {
+    return typeof text === 'string' && /^\d{12}$/.test(text.trim());
+}
+
+// 获取最新版本：按 VERSION_LATEST_CANDIDATES 顺序逐个尝试（各带短超时），
+// 任一成功且版本号合法即返回；全部失败返回 null（由调用方静默处理）。
+// fetchImpl 可注入（测试用），默认走全局 fetch。
+async function fetchLatestVersion(fetchImpl = null, candidates = VERSION_LATEST_CANDIDATES) {
+    for (const url of candidates) {
         try {
-            return await fetchVersion(VERSION_CONFIG.LATEST_DIRECT);
-        } catch (directError) {
-            console.warn('未获取到最新版本信息，仅显示当前版本');
-            return null;
+            const fetchFn = fetchImpl
+                ? (async (u) => {
+                    const res = await fetchImpl(u);
+                    if (!res || !res.ok) throw new Error(`获取版本失败: ${u}`);
+                    return await res.text();
+                })
+                : fetchVersionWithTimeout;
+            const text = await fetchFn(url);
+            if (isValidVersionText(text)) {
+                return text;
+            }
+            console.warn('版本内容非法，跳过该候选:', url);
+        } catch (error) {
+            // 继续下一个候选
         }
     }
+    console.warn('未获取到最新版本信息，仅显示当前版本');
+    return null;
 }
 
 // 版本检查函数
@@ -161,3 +192,8 @@ function displayVersionElement(element) {
 
 // 页面加载完成后添加版本信息
 document.addEventListener('DOMContentLoaded', addVersionInfoToFooter);
+
+// 供 node:test 消费的纯数据导出（浏览器端无 module，此块被忽略）
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { VERSION_LATEST_CANDIDATES, fetchLatestVersion, isValidVersionText, VERSION_CONFIG };
+}
