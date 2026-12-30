@@ -13,6 +13,8 @@
 //   getCachedVariant(url)        -> Promise<string|null>   处理后的播放列表缓存读取（可选，CF 用 KV）
 //   cacheVariant(url, content)   -> Promise<void>          处理后的播放列表缓存写入（可选，CF 用 KV）
 
+import { stripAdSegmentsFromM3U8 } from './ad-filter.mjs';
+
 export function getBaseUrl(urlStr) {
     if (!urlStr) return '';
     try {
@@ -147,6 +149,10 @@ function processUriAttributeLine(line, baseUrl, log, label, authQuery = '') {
 
 // 处理媒体播放列表（分片列表）
 export function processMediaPlaylist(url, content, { log, authQuery = '' } = {}) {
+    // 先剔除广告分片（结构特征），再逐行重写地址。
+    // 剔除是纯字符串处理、与地址重写无关；直播/主列表/无广告流会原样返回，
+    // 不影响 KEY/MAP 重写、鉴权透传与 Range/206 语义。
+    content = stripAdSegmentsFromM3U8(content);
     const baseUrl = getBaseUrl(url);
     if (!baseUrl) {
         log?.(`无法确定媒体列表的 Base URL: ${url}，相对路径可能无法处理。`);
