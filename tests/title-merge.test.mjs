@@ -20,11 +20,12 @@ function loadBoth() {
     vm.createContext(sandbox);
     // 先跑 search.js（提供 titleDedupKey / filterResultsBySource）
     vm.runInContext(readFileSync(fileURLToPath(new URL('../js/search.js', import.meta.url)), 'utf8'), sandbox);
-    // 再跑 app.js 的 mergeDuplicateTitles（只需函数本体，截取从注释到函数结束）
+    // 再跑 app.js 的 mergeDuplicateTitles（只需函数本体）。
+    // 用正则按函数名截取，兼容 CRLF/LF（不要写死 \n 锚点）。
     const appCode = readFileSync(fileURLToPath(new URL('../js/app.js', import.meta.url)), 'utf8');
-    const start = appCode.indexOf('/**\n * 多源同名片合并');
-    const end = appCode.indexOf('// 添加当前播放的集数索引');
-    vm.runInContext(appCode.slice(start, end), sandbox);
+    const fnMatch = appCode.match(/function mergeDuplicateTitles\(results\)\s*\{[\s\S]*?\r?\n\}/);
+    if (!fnMatch) throw new Error('mergeDuplicateTitles 函数未找到');
+    vm.runInContext(fnMatch[0], sandbox);
     return sandbox;
 }
 
