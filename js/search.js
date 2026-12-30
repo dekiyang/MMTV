@@ -4,6 +4,59 @@ function normalizeSearchText(text) {
     return String(text || '').toLowerCase().replace(/\s+/g, '');
 }
 
+// --- 标题归一化（移植自 MoonTV search-title.ts，MIT © LunaTechLab） ---
+// 全角括号/空白/分隔符归一，用于相关性过滤与多源同名片去重；
+// 年份注释不参与「主标题」比较，避免「三体(2024)」与「三体(2020)」被误合。
+
+/** 全角括号转半角、压缩空白、括号两侧不留空格、小写 */
+function normalizeTitle(title) {
+    return String(title || '')
+        .replace(/（/g, '(')
+        .replace(/）/g, ')')
+        .trim()
+        .replace(/\s+/g, ' ')
+        .replace(/\s*([()])\s*/g, '$1')
+        .toLowerCase();
+}
+
+/** 常见标点/分隔符：上游引擎会据此切分标题 */
+const SEARCH_TITLE_SEPARATORS =
+    /[().,!?;:#&|/~\\。，、！？；：＃＊｜／＜～～…]/;
+
+/** 纯年份片段（不参与主标题竞争） */
+const YEAR_FRAGMENT = /^(?:19|20)\d{2}$/;
+
+/** 取最长的非年份片段作为主标题；整串只有年份时返回归一后的整串 */
+function getMainTitle(title) {
+    const normalized = String(title || '')
+        .replace(/（/g, '(')
+        .replace(/）/g, ')')
+        .trim()
+        .replace(/\s+/g, ' ');
+    let longest = '';
+    for (const fragment of normalized.split(SEARCH_TITLE_SEPARATORS)) {
+        const candidate = fragment.trim();
+        if (!candidate || YEAR_FRAGMENT.test(candidate)) continue;
+        if (Array.from(candidate).length > Array.from(longest).length) {
+            longest = candidate;
+        }
+    }
+    return longest || normalized;
+}
+
+/**
+ * 多源同名片去重键：主标题 + 年份注释。
+ * 同名不同年份（三体(2024) vs 三体(2020)）键不同，不合并。
+ */
+function titleDedupKey(title) {
+    const full = normalizeTitle(title);
+    // 提取末尾的年份注释，保留在键里，区分同名不同年份
+    const yearMatch = full.match(/\((\d{4})\)$/);
+    const year = yearMatch ? yearMatch[1] : '';
+    const main = getMainTitle(title).toLowerCase();
+    return year ? `${main}(${year})` : main;
+}
+
 // 按采集源筛选结果：'all' 返回全量；指定 source_code 只保留该源；未知源/空输入返回空数组。
 // 结果卡片徽标与结果区上方的来源筛选条共用这一份实现（见 app.js 的 renderSourceFilterBar）。
 function filterResultsBySource(results, sourceKey) {
