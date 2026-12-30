@@ -89,3 +89,32 @@ test('pickLevelIndexByHeight：未手动选过档（记忆为 0）时不干预�
     // 档位完全拿不到高度 → 交给 ABR
     assert.equal(pickLevelIndexByHeight([{ height: undefined, bitrate: 0 }], 1080), -1);
 });
+
+test('行为验证：手动选 1080 → 换源到只有 720/480 的源应选 720；选自动清偏好', () => {
+    // 模拟用户在源 A 选了 1080 档
+    const sourceA = [
+        { height: 1080, bitrate: 4500000 },
+        { height: 720, bitrate: 2500000 },
+    ];
+    const chosenIndex = pickLevelIndexByHeight(sourceA, 1080);
+    const rememberedHeight = levelHeight(sourceA[chosenIndex]); // 应=1080
+    assert.equal(rememberedHeight, 1080);
+
+    // 换到源 B：只有 720/480（无 1080）
+    const sourceB = [
+        { height: 720, bitrate: 2500000 },
+        { height: 480, bitrate: 1200000 },
+    ];
+    const idxB = pickLevelIndexByHeight(sourceB, rememberedHeight);
+    assert.equal(idxB, 0, '应选不高于 1080 的最高档 = 720（idx 0）');
+    assert.equal(levelHeight(sourceB[idxB]), 720);
+
+    // 换回源 A（多档）应回到 1080
+    const idxBack = pickLevelIndexByHeight(sourceA, rememberedHeight);
+    assert.equal(idxBack, 0);
+    assert.equal(levelHeight(sourceA[idxBack]), 1080);
+
+    // 选「自动」：偏好清零，下次不干预
+    const cleared = 0;
+    assert.equal(pickLevelIndexByHeight(sourceA, cleared), -1, '清偏好后返回 -1（ABR）');
+});

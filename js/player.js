@@ -552,6 +552,72 @@ function pickLevelIndexByHeight(levels, rememberedHeight) {
     return lowestIndex;
 }
 
+// 当前档位菜单是否已注册过（同一 HLS 实例不重复注册）
+let qualityMenuBoundForHls = null;
+
+/**
+ * 在 ArtPlayer 设置面板里加一个「画质」自定义项。
+ * 默认显示「自动」；列出各档（按高度命名）；点击某档：
+ *  - 设为 currentLevel，并把该档真实高度写入 playerPrefs.qualityHeight（跨源/跨集记忆）；
+ *  - 点「自动」则清除偏好（qualityHeight=0），恢复 ABR。
+ */
+function setupQualityMenu(hls) {
+    if (!art || !hls) return;
+    if (qualityMenuBoundForHls === hls) return;
+    qualityMenuBoundForHls = hls;
+
+    const levels = hls.levels || [];
+    // 单档或无档时不显示菜单（没意义）
+    if (levels.length <= 1) return;
+
+    const labelOf = (height) => {
+        if (!height) return '自动';
+        if (height >= 2160) return '4K';
+        if (height >= 1080) return '1080P';
+        if (height >= 720) return '720P';
+        if (height >= 480) return '480P';
+        if (height >= 360) return '360P';
+        return `${height}P`;
+    };
+
+    const refreshHtml = () => {
+        const currentIdx = hls.currentLevel;
+        if (currentIdx === -1 || currentIdx === undefined) return '自动';
+        const h = levelHeight(levels[currentIdx]);
+        return labelOf(h);
+    };
+
+    art.option.setting = art.option.setting || [];
+    // 移除旧的画质项（切集时重注册）
+    art.option.setting = art.option.setting.filter(item => item.tooltip !== '画质');
+    art.option.setting.push({
+        tooltip: '画质',
+        $icon: '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v12H4z" opacity=".3"/><path d="M4 6h16v2H4zM4 16h16v2H4z"/></svg>',
+        html: refreshHtml,
+        click: function () {
+            // 弹出简易选择器：自动 + 各档
+            const current = hls.currentLevel;
+            const items = ['自动', ...levels.map((lv, i) => labelOf(levelHeight(lv)) || `档${i + 1}`)];
+            const choice = window.prompt(
+                `选择画质（当前：${refreshHtml()}）\n${items.map((t, i) => `${i}. ${t}`).join('\n')}\n输入序号：`,
+                playerPrefs.qualityHeight > 0 ? String(levels.findIndex(lv => levelHeight(lv) === playerPrefs.qualityHeight) + 1) : '0'
+            );
+            const idx = Number.parseInt(choice, 10);
+            if (Number.isNaN(idx)) return;
+            if (idx === 0) {
+                // 自动：清除偏好，恢复 ABR
+                savePlayerPrefs({ qualityHeight: 0 });
+                hls.currentLevel = -1;
+            } else if (idx >= 1 && idx <= levels.length) {
+                const target = idx - 1;
+                hls.currentLevel = target;
+                savePlayerPrefs({ qualityHeight: levelHeight(levels[target]) });
+            }
+            art.show(false);
+        },
+    });
+}
+
 // 读取上次的音量 / 静音 / 倍速；非法值回落到默认值，避免旧数据把播放器调成静音或 0 倍速
 function loadPlayerPrefs() {
     const prefs = { ...DEFAULT_PLAYER_PREFS };
@@ -835,6 +901,8 @@ async function initPlayer(videoUrl) {
                             hls.currentLevel = idx;
                         }
                     }
+                    // 档位菜单数据就绪：注册 ArtPlayer 自定义画质菜单项
+                    setupQualityMenu(hls);
                     video.play().catch(e => {
                     });
                 });
