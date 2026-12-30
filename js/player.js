@@ -95,7 +95,7 @@ let pendingSeekPosition = 0; // 换源后待恢复的播放位置（秒）
 // 播放偏好（音量 / 静音 / 倍速）跨影片记忆；进度按「影片 + 集数」记忆
 const PLAYER_PREFS_KEY = 'playerPreferences';
 const PROGRESS_KEY_PREFIX = 'videoProgress_v2_';
-const DEFAULT_PLAYER_PREFS = { volume: 0.8, muted: false, rate: 1 };
+const DEFAULT_PLAYER_PREFS = { volume: 0.8, muted: false, rate: 1, qualityHeight: 0 };
 let playerPrefs = loadPlayerPrefs();
 let longPressSpeedActive = false; // 移动端长按重播期间的临时倍速不写入偏好
 let rateTrackingReady = false; // 首个 loadedmetadata 之前不记忆倍速（避免初始化时的 1x 覆盖）
@@ -473,6 +473,85 @@ async function resolvePlaybackUrl(videoUrl) {
 // =================================
 // ========= 播放偏好记忆 ==========
 // =================================
+
+// --- 码率按高度记忆（移植自 MoonTV hls-quality.ts，MIT © LunaTechLab） ---
+// master playlist 常只给 BANDWIDTH 不给 RESOLUTION，此时 hls.js 的 level.height
+// 为 undefined；记忆的是「画面高度」而非 level 下标，因为换集/换源后档位数量
+// 与顺序都会变，记住下标会指向错误档位。
+
+/** 码率阶梯（bps → 推断画面高度），降序；只在 master 缺 RESOLUTION 时使用 */
+const BITRATE_LADDER = [
+    { minBps: 30000000, height: 4320 },
+    { minBps: 14000000, height: 2160 },
+    { minBps: 8000000, height: 1440 },
+    { minBps: 4000000, height: 1080 },
+    { minBps: 2000000, height: 720 },
+    { minBps: 1000000, height: 480 },
+    { minBps: 500000, height: 360 },
+    { minBps: 250000, height: 240 },
+];
+/** 低于最低码率阶梯时的推断高度 */
+const LOWEST_INFERRED_HEIGHT = 144;
+
+/**
+ * 码率（bps）→ 推断的画面高度；无码率信息时返回 0。
+ * 只是展示与匹配用的近似值，不参与任何实际解码/渲染决策。
+ */
+function inferHeightFromBitrate(bitrate) {
+    if (typeof bitrate !== 'number' || !Number.isFinite(bitrate) || bitrate <= 0) return 0;
+    for (const step of BITRATE_LADDER) {
+        if (bitrate >= step.minBps) return step.height;
+    }
+    return LOWEST_INFERRED_HEIGHT;
+}
+
+/**
+ * 取某档位的有效高度：优先 level.height（master 给了 RESOLUTION），
+ * 否则按 level.bitrate 推断。都拿不到返回 0。
+ */
+function levelHeight(level) {
+    if (!level) return 0;
+    if (typeof level.height === 'number' && level.height > 0) return level.height;
+    return inferHeightFromBitrate(level.bitrate);
+}
+
+/**
+ * 在档位列表里挑「不高于记忆高度的最近档」：
+ * 同高度 → 更高档中最低 → 更低档中最高。
+ * 没有任何可用高度时返回 -1（交给 ABR）。
+ */
+function pickLevelIndexByHeight(levels, rememberedHeight) {
+    if (!Array.isArray(levels) || levels.length === 0) return -1;
+    if (!rememberedHeight || rememberedHeight <= 0) return -1;
+
+    const heights = levels.map(levelHeight);
+    if (heights.every(h => h <= 0)) return -1;
+
+    // 找所有 ≤ 记忆高度的档，取其中高度最高的（最接近但不超过记忆）
+    let bestIndex = -1;
+    let bestHeight = -1;
+    heights.forEach((h, i) => {
+        if (h <= 0) return;
+        if (h <= rememberedHeight && h > bestHeight) {
+            bestHeight = h;
+            bestIndex = i;
+        }
+    });
+    if (bestIndex >= 0) return bestIndex;
+
+    // 所有档都比记忆高：取最低的那档（最接近记忆）
+    let lowestIndex = -1;
+    let lowestHeight = Infinity;
+    heights.forEach((h, i) => {
+        if (h <= 0) return;
+        if (h < lowestHeight) {
+            lowestHeight = h;
+            lowestIndex = i;
+        }
+    });
+    return lowestIndex;
+}
+
 // 读取上次的音量 / 静音 / 倍速；非法值回落到默认值，避免旧数据把播放器调成静音或 0 倍速
 function loadPlayerPrefs() {
     const prefs = { ...DEFAULT_PLAYER_PREFS };
@@ -484,6 +563,8 @@ function loadPlayerPrefs() {
             if (Number.isFinite(saved.volume)) prefs.volume = Math.min(1, Math.max(0, saved.volume));
             if (typeof saved.muted === 'boolean') prefs.muted = saved.muted;
             if (Number.isFinite(saved.rate) && saved.rate >= 0.5 && saved.rate <= 2) prefs.rate = saved.rate;
+            // 画质高度偏好：只有正数才视为用户手动选过档；0 表示未选过、保持 ABR
+            if (Number.isFinite(saved.qualityHeight) && saved.qualityHeight > 0) prefs.qualityHeight = saved.qualityHeight;
         }
     } catch (e) {
     }
@@ -746,6 +827,14 @@ async function initPlayer(videoUrl) {
                 video.disableRemotePlayback = false;
 
                 hls.on(Hls.Events.MANIFEST_PARSED, function () {
+                    // 只有用户手动选过档（qualityHeight>0）才应用高度记忆；
+                    // 否则保持默认 ABR（startLevel:-1），不干预。
+                    if (playerPrefs.qualityHeight > 0 && hls.levels && hls.levels.length > 0) {
+                        const idx = pickLevelIndexByHeight(hls.levels, playerPrefs.qualityHeight);
+                        if (idx >= 0) {
+                            hls.currentLevel = idx;
+                        }
+                    }
                     video.play().catch(e => {
                     });
                 });
