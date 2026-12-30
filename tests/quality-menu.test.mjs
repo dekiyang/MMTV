@@ -209,3 +209,61 @@ test('onSelect 返回确定字符串（不是 undefined），避免 ArtPlayer �
     // 不得返回 undefined
     assert.ok(ret720 !== undefined && retAuto !== undefined);
 });
+
+test('程序化同步 UI（syncQualityMenuUI）不触发 onSelect、不改偏好、不改 currentLevel', () => {
+    const storage = {};
+    const sandbox = {
+        localStorage: {
+            getItem: (k) => storage[k] ?? null,
+            setItem: (k, v) => { storage[k] = String(v); },
+        },
+        window: {},
+        console,
+    };
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    const start = code.indexOf('/** 码率阶梯');
+    const end = code.indexOf('// 音量 / 静音 / 倍速变化时写回');
+    sandbox.playerPrefs = { volume: 0.8, muted: false, rate: 1, qualityHeight: 1080 };
+    sandbox.PLAYER_PREFS_KEY = 'playerPreferences';
+    vm.runInContext(code.slice(start, end), sandbox);
+
+    // 模拟 ArtPlayer setting.check：记录被 check 的 selector 项
+    const checkCalls = [];
+    const levels = [{height:1080}, {height:720}, {height:480}];
+    const hls = { levels, currentLevel: -1 };
+    const addedItems = [];
+    sandbox.art = {
+        setting: {
+            add: (item) => { addedItems.push(item); item.items = []; },
+            check: (sel) => checkCalls.push(sel),
+            items: [],
+        },
+    };
+    sandbox.setupQualityMenu(hls);
+
+    // 记录初始偏好与 currentLevel
+    const prefsBefore = JSON.parse(storage['playerPreferences'] || '{}');
+    const levelBefore = hls.currentLevel;
+
+    // 应用偏好后：currentLevel 被外部设为 0（1080档），然后调用 syncQualityMenuUI
+    hls.currentLevel = 0;
+    sandbox.syncQualityMenuUI(hls);
+
+    // 1. check 被调用，且选中的是 selector[1]（1080P 档）
+    assert.equal(checkCalls.length, 1, 'setting.check 被调用一次');
+    assert.equal(checkCalls[0].html, '1080P', 'check 选中 1080P 档');
+
+    // 2. 偏好未被改写（qualityHeight 仍是 1080，没被 onSelect 重写）
+    const prefsAfter = JSON.parse(storage['playerPreferences'] || '{}');
+    assert.equal(prefsAfter.qualityHeight, prefsBefore.qualityHeight, '偏好未被同步过程改写');
+
+    // 3. currentLevel 未被同步过程改动
+    assert.equal(hls.currentLevel, 0, 'currentLevel 未被同步过程改动');
+
+    // 4. currentLevel=-1（自动）时，check 选中 selector[0]（自动）
+    checkCalls.length = 0;
+    hls.currentLevel = -1;
+    sandbox.syncQualityMenuUI(hls);
+    assert.equal(checkCalls[0].html, '自动', '自动时 check 选中「自动」项');
+});
