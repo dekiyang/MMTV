@@ -59,11 +59,18 @@ function titleDedupKey(title) {
 
 // 按采集源筛选结果：'all' 返回全量；指定 source_code 只保留该源；未知源/空输入返回空数组。
 // 结果卡片徽标与结果区上方的来源筛选条共用这一份实现（见 app.js 的 renderSourceFilterBar）。
+// 合并后的卡（source_codes 数组）只要该源在数组里就算命中。
 function filterResultsBySource(results, sourceKey) {
     if (!Array.isArray(results)) return [];
     if (sourceKey === 'all') return results;
     if (!sourceKey) return [];
-    return results.filter(item => (item && item.source_code) === sourceKey);
+    return results.filter(item => {
+        if (!item) return false;
+        if (Array.isArray(item.source_codes) && item.source_codes.length > 0) {
+            return item.source_codes.includes(sourceKey);
+        }
+        return item.source_code === sourceKey;
+    });
 }
 
 async function searchByAPIAndKeyWord(apiId, query) {

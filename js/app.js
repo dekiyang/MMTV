@@ -7,6 +7,49 @@ let customAPIs = JSON.parse(localStorage.getItem('customAPIs') || '[]'); // 存�
 window.lastSearchResults = [];
 window.currentSourceFilter = 'all';
 
+/**
+ * 多源同名片合并：主标题+年份一致的结果合并为一条。
+ * 合并规则（保守）：
+ *  - titleDedupKey（主标题+末尾年份）相同才合并；
+ *  - 合并后保留所有来源：source_codes 数组（去重），source_name 取第一个非空；
+ *  - 其他字段（vod_id/vod_pic/vod_year 等）取第一条的，不猜。
+ * 拿不准就不合并：无年份信息时 titleDedupKey 已含完整归一标题，
+ * 只有主标题与年份都一致才会归并。
+ */
+function mergeDuplicateTitles(results) {
+    if (!Array.isArray(results)) return [];
+    if (results.length <= 1) return results;
+    const groups = new Map();
+    for (const item of results) {
+        const key = titleDedupKey(item.vod_name || '');
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(item);
+    }
+    const merged = [];
+    for (const group of groups.values()) {
+        if (group.length === 1) {
+            merged.push(group[0]);
+            continue;
+        }
+        // 合并：以第一条为基底，收集所有 source_code
+        const base = { ...group[0] };
+        const codes = [];
+        const names = [];
+        for (const it of group) {
+            if (it.source_code && !codes.includes(it.source_code)) codes.push(it.source_code);
+            if (it.source_name && !names.includes(it.source_name)) names.push(it.source_name);
+        }
+        base.source_codes = codes;
+        base.source_names = names;
+        // 兼容按源筛选：source_code 仍指向第一个源（filterResultsBySource 按 source_code 匹配）
+        base.source_code = codes[0] || base.source_code;
+        base.source_name = names[0] || base.source_name;
+        base._mergedCount = group.length;
+        merged.push(base);
+    }
+    return merged;
+}
+
 // 添加当前播放的集数索引
 let currentEpisodeIndex = 0;
 // 添加当前视频的所有集数
@@ -636,10 +679,18 @@ function renderSourceFilterBar() {
     // 每次渲染都重建按钮：以 window.currentSourceFilter 为高亮基准，
     // 避免点击后只改卡片、按钮高亮不刷新（高亮由「重渲染整条筛选条」保证）
     const currentFilter = window.currentSourceFilter;
+    // 计数口径：合并后的一条卡可能属于多个 source_code（source_codes 数组），
+    // 每个源各计一次；未合并的单源卡按 source_code 计一次。
     const counts = new Map();
+    const sampleByCode = new Map();
     for (const item of window.lastSearchResults) {
-        const key = item.source_code || '';
-        counts.set(key, (counts.get(key) || 0) + 1);
+        const codes = Array.isArray(item.source_codes) && item.source_codes.length > 0
+            ? item.source_codes
+            : [item.source_code || ''];
+        for (const key of codes) {
+            counts.set(key, (counts.get(key) || 0) + 1);
+            if (!sampleByCode.has(key)) sampleByCode.set(key, item);
+        }
     }
 
     const makeButton = (key, label, count) => {
@@ -660,7 +711,7 @@ function renderSourceFilterBar() {
     // 按条数从多到少排列各源，与结果卡片里的来源徽标文案一致
     const sortedKeys = [...counts.keys()].sort((a, b) => counts.get(b) - counts.get(a));
     for (const key of sortedKeys) {
-        const sample = window.lastSearchResults.find(r => (r.source_code || '') === key);
+        const sample = sampleByCode.get(key);
         bar.appendChild(makeButton(key, sample?.source_name || key, counts.get(key)));
     }
 }
@@ -800,6 +851,10 @@ async function search() {
                 allResults = allResults.concat(results);
             }
         });
+
+        // 多源同名片合并：主标题+年份一致的结果合并为一条，
+        // 保留所有来源（source_code 数组）；同名不同年份不合并；拿不准不合并。
+        allResults = mergeDuplicateTitles(allResults);
 
         // 采集源会返回仅模糊命中的条目（例如只命中关键词里的一个字）。
         // 按归一化后的标题/副标题是否命中关键词分组，命中项在前，组内沿用名称、来源排序，
