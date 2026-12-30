@@ -552,71 +552,78 @@ function pickLevelIndexByHeight(levels, rememberedHeight) {
     return lowestIndex;
 }
 
-// 当前档位菜单是否已注册过（同一 HLS 实例不重复注册）
-let qualityMenuBoundForHls = null;
+// 当前画质设置项是否已注册（同一 HLS 实例不重复注册；切源后按 levels 重建）
+let qualityMenuBoundKey = null;
+
+/** 档位高度 → 菜单文案 */
+function qualityLabel(height) {
+    if (!height) return '自动';
+    if (height >= 2160) return '4K';
+    if (height >= 1440) return '2K';
+    if (height >= 1080) return '1080P';
+    if (height >= 720) return '720P';
+    if (height >= 480) return '480P';
+    if (height >= 360) return '360P';
+    return `${height}P`;
+}
 
 /**
- * 在 ArtPlayer 设置面板里加一个「画质」自定义项。
- * 默认显示「自动」；列出各档（按高度命名）；点击某档：
- *  - 设为 currentLevel，并把该档真实高度写入 playerPrefs.qualityHeight（跨源/跨集记忆）；
- *  - 点「自动」则清除偏好（qualityHeight=0），恢复 ABR。
+ * 用 ArtPlayer 原生 setting 选择器注册「画质」项。
+ * 不弹浏览器 prompt；与设置面板同一交互层级。
+ *  - selector 列表：['自动', '4K', '1080P', '720P', ...]（按真实高度命名，无 RESOLUTION 用推断高度）
+ *  - onSelect：选「自动」清偏好（qualityHeight=0）并回 currentLevel=-1（ABR）；
+ *    选某档切 currentLevel 并把该档真实高度写入 qualityHeight。
+ *  - 单档/无档时不注册（隐藏该项）。
  */
 function setupQualityMenu(hls) {
-    if (!art || !hls) return;
-    if (qualityMenuBoundForHls === hls) return;
-    qualityMenuBoundForHls = hls;
-
+    if (!art || !hls || !art.setting || typeof art.setting.add !== 'function') return;
     const levels = hls.levels || [];
     // 单档或无档时不显示菜单（没意义）
     if (levels.length <= 1) return;
 
-    const labelOf = (height) => {
-        if (!height) return '自动';
-        if (height >= 2160) return '4K';
-        if (height >= 1080) return '1080P';
-        if (height >= 720) return '720P';
-        if (height >= 480) return '480P';
-        if (height >= 360) return '360P';
-        return `${height}P`;
-    };
+    // 用「档位高度列表」作为 key：同一套档位不重复注册；换源/换集档位变了才重建
+    const key = levels.map(lv => levelHeight(lv)).join(',');
+    if (qualityMenuBoundKey === key) return;
+    qualityMenuBoundKey = key;
 
-    const refreshHtml = () => {
-        const currentIdx = hls.currentLevel;
-        if (currentIdx === -1 || currentIdx === undefined) return '自动';
-        const h = levelHeight(levels[currentIdx]);
-        return labelOf(h);
-    };
+    // 移除旧的画质项（ArtPlayer setting 是数组，按 id 过滤）
+    if (Array.isArray(art.setting.items)) {
+        art.setting.items = art.setting.items.filter(item => item.tooltip !== '画质');
+    }
 
-    art.option.setting = art.option.setting || [];
-    // 移除旧的画质项（切集时重注册）
-    art.option.setting = art.option.setting.filter(item => item.tooltip !== '画质');
-    art.option.setting.push({
+    // 构造 selector 列表：第一项「自动」，后续各档按高度命名
+    const heightOfIndex = (idx) => levelHeight(levels[idx]);
+    const selector = ['自动', ...levels.map((lv, i) => qualityLabel(heightOfIndex(i)))];
+
+    // 当前选中项索引：自动=0；否则找 currentLevel 对应的档位
+    const currentLevel = hls.currentLevel;
+    let defaultIndex = 0;
+    if (currentLevel !== -1 && currentLevel !== undefined) {
+        // currentLevel +1（因为 selector[0] 是「自动」）
+        defaultIndex = currentLevel + 1;
+    }
+
+    art.setting.add({
         tooltip: '画质',
         $icon: '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v12H4z" opacity=".3"/><path d="M4 6h16v2H4zM4 16h16v2H4z"/></svg>',
-        html: refreshHtml,
-        click: function () {
-            // 弹出简易选择器：自动 + 各档
-            const current = hls.currentLevel;
-            const items = ['自动', ...levels.map((lv, i) => labelOf(levelHeight(lv)) || `档${i + 1}`)];
-            const choice = window.prompt(
-                `选择画质（当前：${refreshHtml()}）\n${items.map((t, i) => `${i}. ${t}`).join('\n')}\n输入序号：`,
-                playerPrefs.qualityHeight > 0 ? String(levels.findIndex(lv => levelHeight(lv) === playerPrefs.qualityHeight) + 1) : '0'
-            );
-            const idx = Number.parseInt(choice, 10);
-            if (Number.isNaN(idx)) return;
-            if (idx === 0) {
+        selector,
+        default: defaultIndex,
+        onSelect: function (value, index) {
+            if (index === 0) {
                 // 自动：清除偏好，恢复 ABR
                 savePlayerPrefs({ qualityHeight: 0 });
                 hls.currentLevel = -1;
-            } else if (idx >= 1 && idx <= levels.length) {
-                const target = idx - 1;
-                hls.currentLevel = target;
-                savePlayerPrefs({ qualityHeight: levelHeight(levels[target]) });
+            } else {
+                const target = index - 1;
+                if (target >= 0 && target < levels.length) {
+                    hls.currentLevel = target;
+                    savePlayerPrefs({ qualityHeight: heightOfIndex(target) });
+                }
             }
-            art.show(false);
         },
     });
 }
+
 
 // 读取上次的音量 / 静音 / 倍速；非法值回落到默认值，避免旧数据把播放器调成静音或 0 倍速
 function loadPlayerPrefs() {
