@@ -381,6 +381,22 @@ function setupDoubanRefreshBtn() {
     };
 }
 
+// 电视剧「最新」是前端补的派生标签（豆瓣 tv 合法 tag 不含它）。
+// 远端 search_tags?type=tv 返回的列表直接覆盖 tvTags 时会把它冲掉，
+// 因此统一走这个合并函数：在「热门」之后插入「最新」，去重，保持远端其余标签顺序。
+// 远端已含「最新」时原样保留其位置，不重复插入。
+function withTvLatestTag(remoteTags) {
+    const tags = Array.isArray(remoteTags) ? [...remoteTags] : [];
+    if (tags.includes('最新')) return tags;
+    const hotIndex = tags.indexOf('热门');
+    if (hotIndex === -1) {
+        tags.unshift('最新');
+    } else {
+        tags.splice(hotIndex + 1, 0, '最新');
+    }
+    return tags;
+}
+
 function fetchDoubanTags() {
     const movieTagsTarget = `https://movie.douban.com/j/search_tags?type=movie`
     fetchDoubanData(movieTagsTarget)
@@ -396,7 +412,7 @@ function fetchDoubanTags() {
     const tvTagsTarget = `https://movie.douban.com/j/search_tags?type=tv`
     fetchDoubanData(tvTagsTarget)
        .then(data => {
-            tvTags = data.tags;
+            tvTags = withTvLatestTag(data.tags);
             if (doubanMovieTvCurrentSwitch === 'tv') {
                 renderDoubanTags(tvTags);
             }
@@ -816,4 +832,9 @@ function resetTagsToDefault() {
     renderRecommend(doubanCurrentTag, doubanPageSize, doubanPageStart);
     
     showToast('已恢复默认标签', 'success');
+}
+
+// 供 node:test 消费的纯函数导出（浏览器端无 module，此块被忽略）
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { withTvLatestTag, defaultTvTags };
 }
