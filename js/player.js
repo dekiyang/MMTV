@@ -554,6 +554,8 @@ function pickLevelIndexByHeight(levels, rememberedHeight) {
 
 // 当前画质设置项是否已注册（同一 HLS 实例不重复注册；切源后按 levels 重建）
 let qualityMenuBoundKey = null;
+// 已注册的画质项引用：程序化应用偏好后用于同步 UI（不触发 onSelect）
+let currentQualityItem = null;
 
 /** 档位高度 → 菜单文案（height=0/缺失时给确定兜底，不得返回 undefined/'自动'） */
 function qualityLabel(height, index) {
@@ -628,12 +630,47 @@ function setupQualityMenu(hls) {
                 hls.currentLevel = idx;
                 savePlayerPrefs({ qualityHeight: heightOfIndex(idx) });
             }
+            // 强制同步高亮与 tooltip 到用户实际选择的项。
+            // ABR 接管（currentLevel=-1）后会异步把 currentLevel 改回某个具体档，
+            // 若不同步高亮会错位。setting.check 是纯 UI 操作，不触发 onSelect。
+            if (art && art.setting && typeof art.setting.check === 'function') {
+                try { art.setting.check(item); } catch (e) { /* 兼容旧版本 */ }
+            }
             // 返回确定的文案，避免 undefined
             return label;
         },
     };
 
     art.setting.add(qualityItem);
+    currentQualityItem = qualityItem;
+}
+
+/**
+ * 程序化同步画质菜单 UI（不触发 onSelect、不改偏好、不改 currentLevel）。
+ * 用于 MANIFEST_PARSED 应用 qualityHeight 偏好后，让设置面板显示实际档位。
+ *  - hls.currentLevel === -1 → 显示「自动」
+ *  - 否则显示该档位文案（与 selector html 一致）
+ *  - 若偏好档位当前源不存在（pickLevelIndexByHeight 选了最近档），
+ *    显示的是实际档位文案，不是记忆值。
+ */
+function syncQualityMenuUI(hls) {
+    if (!currentQualityItem || !currentQualityItem.selector) return;
+    const idx = hls && hls.currentLevel;
+    let sel;
+    if (idx === -1 || idx === undefined) {
+        sel = currentQualityItem.selector[0]; // 自动
+    } else {
+        // selector[0]=自动，selector[i+1]=档位 i
+        sel = currentQualityItem.selector[idx + 1] || currentQualityItem.selector[0];
+    }
+    // ArtPlayer Setting.check(e)：$parent.tooltip = e.html，并更新选中高亮。
+    // 这是纯 UI 同步，不会调用 onSelect，因此不会递归写偏好/改 currentLevel。
+    if (art && art.setting && typeof art.setting.check === 'function') {
+        try { art.setting.check(sel); } catch (e) { /* 兼容旧版本 */ }
+    } else if (currentQualityItem.tooltip !== undefined) {
+        // 兜底：手动设 tooltip（不经过 setter 副作用）
+        try { currentQualityItem.tooltip = sel.html; } catch (e) { /* noop */ }
+    }
 }
 
 
@@ -914,14 +951,32 @@ async function initPlayer(videoUrl) {
                 hls.on(Hls.Events.MANIFEST_PARSED, function () {
                     // 只有用户手动选过档（qualityHeight>0）才应用高度记忆；
                     // 否则保持默认 ABR（startLevel:-1），不干预。
+                    let lockedIdx = -1;
                     if (playerPrefs.qualityHeight > 0 && hls.levels && hls.levels.length > 0) {
-                        const idx = pickLevelIndexByHeight(hls.levels, playerPrefs.qualityHeight);
-                        if (idx >= 0) {
-                            hls.currentLevel = idx;
+                        lockedIdx = pickLevelIndexByHeight(hls.levels, playerPrefs.qualityHeight);
+                        if (lockedIdx >= 0) {
+                            // 用 nextLevel 而非 currentLevel：MANIFEST_PARSED 阶段
+                            // currentLevel 会被 ABR 立即覆盖回 -1；nextLevel 是
+                            // "下次切换用的档位"，hls.js 会采纳并关闭 ABR。
+                            hls.nextLevel = lockedIdx;
                         }
                     }
                     // 档位菜单数据就绪：注册 ArtPlayer 自定义画质菜单项
                     setupQualityMenu(hls);
+                    // 程序化同步 UI：应用偏好后让设置面板显示实际档位（不触发 onSelect）
+                    syncQualityMenuUI(hls);
+                    // 锁定档位时 nextLevel 不会立即反映在 currentLevel，
+                    // 等 LEVEL_SWITCHED 真正切档后再同步一次 UI，避免刷新后闪现「自动」。
+                    // 自动模式不挂此监听，否则 ABR 自动切档会让 UI 错误地显示成具体档。
+                    if (lockedIdx >= 0) {
+                        let synced = false;
+                        hls.on(Hls.Events.LEVEL_SWITCHED, function onSwitched() {
+                            if (synced) return;
+                            synced = true;
+                            try { hls.off(Hls.Events.LEVEL_SWITCHED, onSwitched); } catch (e) { /* 兼容旧版本 */ }
+                            syncQualityMenuUI(hls);
+                        });
+                    }
                     video.play().catch(e => {
                     });
                 });
