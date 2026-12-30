@@ -70,6 +70,30 @@ button, .card-hover {
     transition: all 0.3s ease;
 }
 
+/* 来源筛选条（结果区上方，「全部 / 各源」按钮） */
+.source-filter-btn {
+    font-size: 0.75rem;
+    padding: 0.25rem 0.625rem;
+    border-radius: 9999px;
+    border: 1px solid var(--border-color);
+    color: #9ca3af;
+    background: transparent;
+    cursor: pointer;
+    white-space: nowrap;
+}
+
+.source-filter-btn:hover {
+    color: #e5e7eb;
+    border-color: rgba(0, 204, 255, 0.5);
+}
+
+.source-filter-btn-active {
+    color: #fff;
+    background: rgba(0, 204, 255, 0.15);
+    border-color: rgba(0, 204, 255, 0.6);
+}
+
+
 /* 改进卡片适应不同内容长度 */
 .card-hover {
     border: 1px solid var(--border-color);

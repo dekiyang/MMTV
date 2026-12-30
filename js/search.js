@@ -4,6 +4,15 @@ function normalizeSearchText(text) {
     return String(text || '').toLowerCase().replace(/\s+/g, '');
 }
 
+// 按采集源筛选结果：'all' 返回全量；指定 source_code 只保留该源；未知源/空输入返回空数组。
+// 结果卡片徽标与结果区上方的来源筛选条共用这一份实现（见 app.js 的 renderSourceFilterBar）。
+function filterResultsBySource(results, sourceKey) {
+    if (!Array.isArray(results)) return [];
+    if (sourceKey === 'all') return results;
+    if (!sourceKey) return [];
+    return results.filter(item => (item && item.source_code) === sourceKey);
+}
+
 async function searchByAPIAndKeyWord(apiId, query) {
     try {
         let apiUrl, apiName, apiBaseUrl;

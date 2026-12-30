@@ -2,6 +2,11 @@
 let selectedAPIs = JSON.parse(localStorage.getItem('selectedAPIs') || '["zy360","dyttzy", "bfzy", "ruyi"]'); // 默认选中资源（tyyszy 已不支持搜索，改用 zy360）
 let customAPIs = JSON.parse(localStorage.getItem('customAPIs') || '[]'); // 存储自定义API列表
 
+// 最近一次搜索的全量结果与当前来源筛选状态（仅内存态，不做偏好记忆）
+// 挂到 window 上，与 showDetails 等既有全局函数保持同一作用域风格
+window.lastSearchResults = [];
+window.currentSourceFilter = 'all';
+
 // 添加当前播放的集数索引
 let currentEpisodeIndex = 0;
 // 添加当前视频的所有集数
@@ -622,6 +627,125 @@ document.addEventListener('passwordVerified', () => {
     }
 });
 
+// 结果区上方的来源筛选条：按本次结果里实际出现的源生成「全部 / 各源」按钮，
+// 点击只切换内存中的 currentSourceFilter 并重渲染卡片，不发请求、不记忆偏好。
+function renderSourceFilterBar() {
+    const bar = document.getElementById('sourceFilterBar');
+    if (!bar) return;
+
+    // 每次渲染都重建按钮：以 window.currentSourceFilter 为高亮基准，
+    // 避免点击后只改卡片、按钮高亮不刷新（高亮由「重渲染整条筛选条」保证）
+    const currentFilter = window.currentSourceFilter;
+    const counts = new Map();
+    for (const item of window.lastSearchResults) {
+        const key = item.source_code || '';
+        counts.set(key, (counts.get(key) || 0) + 1);
+    }
+
+    const makeButton = (key, label, count) => {
+        const active = key === currentFilter;
+        const btn = document.createElement('button');
+        btn.className = 'source-filter-btn' + (active ? ' source-filter-btn-active' : '');
+        btn.textContent = `${label} (${count})`;
+        btn.addEventListener('click', () => {
+            window.currentSourceFilter = key;
+            renderSourceFilterBar();
+            renderSearchResults();
+        });
+        return btn;
+    };
+
+    bar.innerHTML = '';
+    bar.appendChild(makeButton('all', '全部', window.lastSearchResults.length));
+    // 按条数从多到少排列各源，与结果卡片里的来源徽标文案一致
+    const sortedKeys = [...counts.keys()].sort((a, b) => counts.get(b) - counts.get(a));
+    for (const key of sortedKeys) {
+        const sample = window.lastSearchResults.find(r => (r.source_code || '') === key);
+        bar.appendChild(makeButton(key, sample?.source_name || key, counts.get(key)));
+    }
+}
+
+// 把 lastSearchResults 按当前 currentSourceFilter 筛选后渲染到结果网格，
+// 并同步筛选条高亮与结果计数。
+function renderSearchResults() {
+    const resultsDiv = document.getElementById('results');
+    if (!resultsDiv) return;
+
+    const filtered = filterResultsBySource(window.lastSearchResults, window.currentSourceFilter);
+
+    const countEl = document.getElementById('searchResultsCount');
+    if (countEl) countEl.textContent = filtered.length;
+
+    if (filtered.length === 0) {
+        resultsDiv.innerHTML = `
+            <div class="col-span-full text-center py-16">
+                <h3 class="mt-2 text-lg font-medium text-gray-400">该来源下没有匹配的结果</h3>
+                <p class="mt-1 text-sm text-gray-500">请切换到「全部」或其他来源</p>
+            </div>
+        `;
+        return;
+    }
+
+    // 添加XSS保护，使用textContent和属性转义
+    resultsDiv.innerHTML = filtered.map(item => {
+        const safeId = item.vod_id ? item.vod_id.toString().replace(/[^\w-]/g, '') : '';
+        const safeName = (item.vod_name || '').toString()
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;');
+        const sourceInfo = item.source_name ?
+            `<span class="bg-[#222] text-xs px-1.5 py-0.5 rounded-full">${item.source_name}</span>` : '';
+        const sourceCode = item.source_code || '';
+
+        // 添加API URL属性，用于详情获取
+        const apiUrlAttr = item.api_url ?
+            `data-api-url="${item.api_url.replace(/"/g, '&quot;')}"` : '';
+
+        // 水平卡片布局：图片在左侧，文本在右侧
+        const hasCover = item.vod_pic && item.vod_pic.startsWith('http');
+
+        return `
+                <div class="card-hover bg-[#111] rounded-lg overflow-hidden cursor-pointer transition-all hover:scale-[1.02] h-full shadow-sm hover:shadow-md" 
+                     onclick="showDetails('${safeId}','${safeName}','${sourceCode}')" ${apiUrlAttr}>
+                    <div class="flex h-full">
+                        ${hasCover ? `
+                        <div class="relative flex-shrink-0 search-card-img-container">
+                            <img src="${item.vod_pic}" alt="${safeName}" 
+                                 class="h-full w-full object-cover transition-transform hover:scale-110" 
+                                 onerror="this.onerror=null; this.src='https://via.placeholder.com/300x450?text=无封面'; this.classList.add('object-contain');" 
+                                 loading="lazy">
+                            <div class="absolute inset-0 bg-gradient-to-r from-black/30 to-transparent"></div>
+                        </div>` : ''}
+                        
+                        <div class="p-2 flex flex-col flex-grow">
+                            <div class="flex-grow">
+                                <h3 class="font-semibold mb-2 break-words line-clamp-2 ${hasCover ? '' : 'text-center'}" title="${safeName}">${safeName}</h3>
+                                
+                                <div class="flex flex-wrap ${hasCover ? '' : 'justify-center'} gap-1 mb-2">
+                                    ${(item.type_name || '').toString().replace(/</g, '&lt;') ?
+                    `<span class="text-xs py-0.5 px-1.5 rounded bg-opacity-20 bg-blue-500 text-blue-300">
+                                          ${(item.type_name || '').toString().replace(/</g, '&lt;')}
+                                      </span>` : ''}
+                                    ${(item.vod_year || '') ?
+                    `<span class="text-xs py-0.5 px-1.5 rounded bg-opacity-20 bg-purple-500 text-purple-300">
+                                          ${item.vod_year}
+                                      </span>` : ''}
+                                </div>
+                                <p class="text-gray-400 line-clamp-2 overflow-hidden ${hasCover ? '' : 'text-center'} mb-2">
+                                    ${(item.vod_remarks || '暂无介绍').toString().replace(/</g, '&lt;')}
+                                </p>
+                            </div>
+                            
+                            <div class="flex justify-between items-center mt-1 pt-1 border-t border-gray-800">
+                                ${sourceInfo ? `<div>${sourceInfo}</div>` : '<div></div>'}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            `;
+    }).join('');
+}
+
 // 搜索功能 - 修改为支持多选API和多页结果
 async function search() {
     // 强化的密码保护校验 - 防止绕过
@@ -695,12 +819,6 @@ async function search() {
             return (a.source_name || '').localeCompare(b.source_name || '');
         });
 
-        // 更新搜索结果计数
-        const searchResultsCount = document.getElementById('searchResultsCount');
-        if (searchResultsCount) {
-            searchResultsCount.textContent = allResults.length;
-        }
-
         // 显示结果区域，调整搜索区域
         document.getElementById('searchArea').classList.remove('flex-1');
         document.getElementById('searchArea').classList.add('mb-8');
@@ -712,11 +830,9 @@ async function search() {
             doubanArea.classList.add('hidden');
         }
 
-        const resultsDiv = document.getElementById('results');
-
-        // 如果没有结果
-        if (!allResults || allResults.length === 0) {
-            resultsDiv.innerHTML = `
+        // 如果没有结果：不渲染筛选条，给出空态提示
+        if (!Array.isArray(allResults) || allResults.length === 0) {
+            document.getElementById('results').innerHTML = `
                 <div class="col-span-full text-center py-16">
                     <svg class="mx-auto h-12 w-12 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" 
@@ -726,6 +842,10 @@ async function search() {
                     <p class="mt-1 text-sm text-gray-500">请尝试其他关键词或更换数据源</p>
                 </div>
             `;
+            const countEl = document.getElementById('searchResultsCount');
+            if (countEl) countEl.textContent = '0';
+            const bar = document.getElementById('sourceFilterBar');
+            if (bar) bar.innerHTML = '';
             hideLoading();
             return;
         }
@@ -757,76 +877,12 @@ async function search() {
             });
         }
 
-        // 添加XSS保护，使用textContent和属性转义
-        const safeResults = allResults.map(item => {
-            const safeId = item.vod_id ? item.vod_id.toString().replace(/[^\w-]/g, '') : '';
-            const safeName = (item.vod_name || '').toString()
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;');
-            const sourceInfo = item.source_name ?
-                `<span class="bg-[#222] text-xs px-1.5 py-0.5 rounded-full">${item.source_name}</span>` : '';
-            const sourceCode = item.source_code || '';
-
-            // 添加API URL属性，用于详情获取
-            const apiUrlAttr = item.api_url ?
-                `data-api-url="${item.api_url.replace(/"/g, '&quot;')}"` : '';
-
-            // 修改为水平卡片布局，图片在左侧，文本在右侧，并优化样式
-            const hasCover = item.vod_pic && item.vod_pic.startsWith('http');
-
-            return `
-                <div class="card-hover bg-[#111] rounded-lg overflow-hidden cursor-pointer transition-all hover:scale-[1.02] h-full shadow-sm hover:shadow-md" 
-                     onclick="showDetails('${safeId}','${safeName}','${sourceCode}')" ${apiUrlAttr}>
-                    <div class="flex h-full">
-                        ${hasCover ? `
-                        <div class="relative flex-shrink-0 search-card-img-container">
-                            <img src="${item.vod_pic}" alt="${safeName}" 
-                                 class="h-full w-full object-cover transition-transform hover:scale-110" 
-                                 onerror="this.onerror=null; this.src='https://via.placeholder.com/300x450?text=无封面'; this.classList.add('object-contain');" 
-                                 loading="lazy">
-                            <div class="absolute inset-0 bg-gradient-to-r from-black/30 to-transparent"></div>
-                        </div>` : ''}
-                        
-                        <div class="p-2 flex flex-col flex-grow">
-                            <div class="flex-grow">
-                                <h3 class="font-semibold mb-2 break-words line-clamp-2 ${hasCover ? '' : 'text-center'}" title="${safeName}">${safeName}</h3>
-                                
-                                <div class="flex flex-wrap ${hasCover ? '' : 'justify-center'} gap-1 mb-2">
-                                    ${(item.type_name || '').toString().replace(/</g, '&lt;') ?
-                    `<span class="text-xs py-0.5 px-1.5 rounded bg-opacity-20 bg-blue-500 text-blue-300">
-                                          ${(item.type_name || '').toString().replace(/</g, '&lt;')}
-                                      </span>` : ''}
-                                    ${(item.vod_year || '') ?
-                    `<span class="text-xs py-0.5 px-1.5 rounded bg-opacity-20 bg-purple-500 text-purple-300">
-                                          ${item.vod_year}
-                                      </span>` : ''}
-                                </div>
-                                <p class="text-gray-400 line-clamp-2 overflow-hidden ${hasCover ? '' : 'text-center'} mb-2">
-                                    ${(item.vod_remarks || '暂无介绍').toString().replace(/</g, '&lt;')}
-                                </p>
-                            </div>
-                            
-                            <div class="flex justify-between items-center mt-1 pt-1 border-t border-gray-800">
-                                ${sourceInfo ? `<div>${sourceInfo}</div>` : '<div></div>'}
-                                <!-- 接口名称过长会被挤变形
-                                <div>
-                                    <span class="text-gray-500 flex items-center hover:text-blue-400 transition-colors">
-                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 mr-1" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.752 11.168l-3.197-2.132A1 1 0 0010 9.87v4.263a1 1 0 001.555.832l3.197-2.132a1 1 0 000-1.664z" />
-                                        </svg>
-                                        播放
-                                    </span>
-                                </div>
-                                -->
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            `;
-        }).join('');
-
-        resultsDiv.innerHTML = safeResults;
+        // 汇总结果保留每条结果的 source_code / source_name（见 search.js），
+        // 这里只缓存全量结果并渲染来源筛选条与卡片；具体卡片 HTML 在 renderSearchResults。
+        window.lastSearchResults = allResults;
+        window.currentSourceFilter = 'all';
+        renderSourceFilterBar();
+        renderSearchResults();
     } catch (error) {
         console.error('搜索错误:', error);
         if (error.name === 'AbortError') {
