@@ -555,9 +555,9 @@ function pickLevelIndexByHeight(levels, rememberedHeight) {
 // 当前画质设置项是否已注册（同一 HLS 实例不重复注册；切源后按 levels 重建）
 let qualityMenuBoundKey = null;
 
-/** 档位高度 → 菜单文案 */
-function qualityLabel(height) {
-    if (!height) return '自动';
+/** 档位高度 → 菜单文案（height=0/缺失时给确定兜底，不得返回 undefined/'自动'） */
+function qualityLabel(height, index) {
+    if (!height || height <= 0) return `档位 ${(index ?? 0) + 1}`;
     if (height >= 2160) return '4K';
     if (height >= 1440) return '2K';
     if (height >= 1080) return '1080P';
@@ -603,7 +603,7 @@ function setupQualityMenu(hls) {
         ...levels.map((lv, i) => ({
             value: i,
             name: `quality-${i}`,
-            html: qualityLabel(heightOfIndex(i)),
+            html: qualityLabel(heightOfIndex(i), i),
             default: (i + 1) === defaultIndex,
         })),
     ];
@@ -615,13 +615,11 @@ function setupQualityMenu(hls) {
         tooltip: selector[defaultIndex] ? selector[defaultIndex].html : '自动',
         selector,
         onSelect: function (item) {
-            // ArtPlayer 传入的是选中的 selector 对象
+            // ArtPlayer 调用链：先 check（$parent.tooltip = item.html），
+            // 再把 onSelect 的返回值赋给 $parent.tooltip。
+            // 所以必须 return 要显示的字符串，否则 tooltip 被设成 undefined。
             const idx = item.value; // -1 = 自动；否则是 level index
-            // 同步更新 tooltip 显示当前选中
-            qualityItem.tooltip = item.html;
-            if (typeof qualityItem.$parent !== 'undefined') {
-                qualityItem.$parent.tooltip = item.html;
-            }
+            const label = item.html || (idx === -1 ? '自动' : `档位 ${idx + 1}`);
             if (idx === -1) {
                 // 自动：清除偏好，恢复 ABR
                 savePlayerPrefs({ qualityHeight: 0 });
@@ -630,6 +628,8 @@ function setupQualityMenu(hls) {
                 hls.currentLevel = idx;
                 savePlayerPrefs({ qualityHeight: heightOfIndex(idx) });
             }
+            // 返回确定的文案，避免 undefined
+            return label;
         },
     };
 

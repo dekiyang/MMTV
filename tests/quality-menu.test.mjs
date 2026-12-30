@@ -142,3 +142,70 @@ test('换源到档位不同的源：重注册新 selector（key 变了）', () =
     assert.equal(addedItems.length, 2, '换源后应重注册');
     assert.equal(JSON.stringify(addedItems[1].selector.map(s=>s.html)), JSON.stringify(['自动', '720P', '480P']));
 });
+
+test('level 无 height/bitrate：selector 文案为「档位 N」，不出现 undefined', () => {
+    const storage = {};
+    const sandbox = {
+        localStorage: {
+            getItem: (k) => storage[k] ?? null,
+            setItem: (k, v) => { storage[k] = String(v); },
+        },
+        window: {},
+        console,
+    };
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    const start = code.indexOf('/** 码率阶梯');
+    const end = code.indexOf('// 音量 / 静音 / 倍速变化时写回');
+    sandbox.playerPrefs = { volume: 0.8, muted: false, rate: 1, qualityHeight: 0 };
+    sandbox.PLAYER_PREFS_KEY = 'playerPreferences';
+    vm.runInContext(code.slice(start, end), sandbox);
+
+    // 三档都无 height 无 bitrate
+    const levels = [{}, {}, {}];
+    const hls = { levels, currentLevel: -1 };
+    const addedItems = [];
+    sandbox.art = { setting: { add: (item) => addedItems.push(item), items: [] } };
+    sandbox.setupQualityMenu(hls);
+
+    const htmls = addedItems[0].selector.map(s => s.html);
+    assert.equal(JSON.stringify(htmls), JSON.stringify(['自动', '档位 1', '档位 2', '档位 3']));
+    // 不得有 undefined
+    assert.ok(htmls.every(h => typeof h === 'string' && h.length > 0), '所有档位文案非空字符串');
+});
+
+test('onSelect 返回确定字符串（不是 undefined），避免 ArtPlayer 把 tooltip 设成 undefined', () => {
+    const storage = {};
+    const sandbox = {
+        localStorage: {
+            getItem: (k) => storage[k] ?? null,
+            setItem: (k, v) => { storage[k] = String(v); },
+        },
+        window: {},
+        console,
+    };
+    sandbox.window = sandbox;
+    vm.createContext(sandbox);
+    const start = code.indexOf('/** 码率阶梯');
+    const end = code.indexOf('// 音量 / 静音 / 倍速变化时写回');
+    sandbox.playerPrefs = { volume: 0.8, muted: false, rate: 1, qualityHeight: 0 };
+    sandbox.PLAYER_PREFS_KEY = 'playerPreferences';
+    vm.runInContext(code.slice(start, end), sandbox);
+
+    const levels = [{height:1080}, {height:720}, {height:480}];
+    const hls = { levels, currentLevel: -1 };
+    const addedItems = [];
+    sandbox.art = { setting: { add: (item) => addedItems.push(item), items: [] } };
+    sandbox.setupQualityMenu(hls);
+
+    const item = addedItems[0];
+    // 选 720P（value=1）
+    const ret720 = item.onSelect(item.selector[2]);
+    assert.equal(typeof ret720, 'string', 'onSelect 返回字符串');
+    assert.equal(ret720, '720P', '返回 720P 文案');
+    // 选自动（value=-1）
+    const retAuto = item.onSelect(item.selector[0]);
+    assert.equal(retAuto, '自动', '返回自动文案');
+    // 不得返回 undefined
+    assert.ok(ret720 !== undefined && retAuto !== undefined);
+});
