@@ -568,10 +568,11 @@ function qualityLabel(height) {
 }
 
 /**
- * 用 ArtPlayer 原生 setting 选择器注册「画质」项。
- * 不弹浏览器 prompt；与设置面板同一交互层级。
+ * 用 ArtPlayer 原生 setting.add 注册「画质」项。
+ * 不弹浏览器 prompt；与「播放速度」等设置项同一交互层级。
+ *  - 通过 art.setting.add({ name, html, tooltip, selector, onSelect }) 注入设置面板
  *  - selector 列表：['自动', '4K', '1080P', '720P', ...]（按真实高度命名，无 RESOLUTION 用推断高度）
- *  - onSelect：选「自动」清偏好（qualityHeight=0）并回 currentLevel=-1（ABR）；
+ *  - onSelect(value, index)：选「自动」清偏好（qualityHeight=0）并回 currentLevel=-1（ABR）；
  *    选某档切 currentLevel 并把该档真实高度写入 qualityHeight。
  *  - 单档/无档时不注册（隐藏该项）。
  */
@@ -586,15 +587,6 @@ function setupQualityMenu(hls) {
     if (qualityMenuBoundKey === key) return;
     qualityMenuBoundKey = key;
 
-    // 移除旧的画质项（ArtPlayer setting 是数组，按 id 过滤）
-    if (Array.isArray(art.setting.items)) {
-        art.setting.items = art.setting.items.filter(item => item.tooltip !== '画质');
-    }
-
-    // 构造 selector 列表：第一项「自动」，后续各档按高度命名
-    const heightOfIndex = (idx) => levelHeight(levels[idx]);
-    const selector = ['自动', ...levels.map((lv, i) => qualityLabel(heightOfIndex(i)))];
-
     // 当前选中项索引：自动=0；否则找 currentLevel 对应的档位
     const currentLevel = hls.currentLevel;
     let defaultIndex = 0;
@@ -603,25 +595,45 @@ function setupQualityMenu(hls) {
         defaultIndex = currentLevel + 1;
     }
 
-    art.setting.add({
-        tooltip: '画质',
-        $icon: '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M4 6h16v12H4z" opacity=".3"/><path d="M4 6h16v2H4zM4 16h16v2H4z"/></svg>',
+    // 构造 selector 列表：第一项「自动」，后续各档按高度命名。
+    // ArtPlayer selector 元素必须是对象 { value, name, html, default }，不是纯字符串。
+    const heightOfIndex = (idx) => levelHeight(levels[idx]);
+    const selector = [
+        { value: -1, name: 'quality-auto', html: '自动', default: defaultIndex === 0 },
+        ...levels.map((lv, i) => ({
+            value: i,
+            name: `quality-${i}`,
+            html: qualityLabel(heightOfIndex(i)),
+            default: (i + 1) === defaultIndex,
+        })),
+    ];
+
+    // 构造「画质」设置项（格式参照 ArtPlayer 内置 playback-rate 项）
+    const qualityItem = {
+        name: 'quality',
+        html: '画质',
+        tooltip: selector[defaultIndex] ? selector[defaultIndex].html : '自动',
         selector,
-        default: defaultIndex,
-        onSelect: function (value, index) {
-            if (index === 0) {
+        onSelect: function (item) {
+            // ArtPlayer 传入的是选中的 selector 对象
+            const idx = item.value; // -1 = 自动；否则是 level index
+            // 同步更新 tooltip 显示当前选中
+            qualityItem.tooltip = item.html;
+            if (typeof qualityItem.$parent !== 'undefined') {
+                qualityItem.$parent.tooltip = item.html;
+            }
+            if (idx === -1) {
                 // 自动：清除偏好，恢复 ABR
                 savePlayerPrefs({ qualityHeight: 0 });
                 hls.currentLevel = -1;
-            } else {
-                const target = index - 1;
-                if (target >= 0 && target < levels.length) {
-                    hls.currentLevel = target;
-                    savePlayerPrefs({ qualityHeight: heightOfIndex(target) });
-                }
+            } else if (idx >= 0 && idx < levels.length) {
+                hls.currentLevel = idx;
+                savePlayerPrefs({ qualityHeight: heightOfIndex(idx) });
             }
         },
-    });
+    };
+
+    art.setting.add(qualityItem);
 }
 
 

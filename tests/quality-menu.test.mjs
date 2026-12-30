@@ -53,24 +53,27 @@ function loadPlayer(levelHeights) {
 test('3 档流：注册「画质」项，selector = [自动,1080P,720P,480P]', () => {
     const { addedItems } = loadPlayer([1080, 720, 480]);
     assert.equal(addedItems.length, 1);
-    assert.equal(addedItems[0].tooltip, '画质');
-    assert.equal(JSON.stringify(addedItems[0].selector), JSON.stringify(['自动', '1080P', '720P', '480P']));
+    assert.equal(addedItems[0].html, '画质');
+    // selector 是对象数组，取 html 字段
+    assert.equal(JSON.stringify(addedItems[0].selector.map(s => s.html)), JSON.stringify(['自动', '1080P', '720P', '480P']));
     assert.equal(typeof addedItems[0].onSelect, 'function');
 });
 
-test('选 1080P（index=1）→ currentLevel=0 且写入 qualityHeight=1080', () => {
+test('选 1080P（value=0）→ currentLevel=0 且写入 qualityHeight=1080', () => {
     const { addedItems, hls, storage } = loadPlayer([1080, 720, 480]);
-    addedItems[0].onSelect('1080P', 1);
+    // selector[1] = 1080P, value=0（level index）
+    addedItems[0].onSelect(addedItems[0].selector[1]);
     assert.equal(hls.currentLevel, 0);
     const prefs = JSON.parse(storage['playerPreferences'] || '{}');
     assert.equal(prefs.qualityHeight, 1080);
 });
 
-test('选「自动」（index=0）→ currentLevel=-1 且清偏好', () => {
+test('选「自动」（value=-1）→ currentLevel=-1 且清偏好', () => {
     const { addedItems, hls, storage } = loadPlayer([1080, 720, 480]);
     // 先手动设个偏好
     storage['playerPreferences'] = JSON.stringify({ qualityHeight: 1080 });
-    addedItems[0].onSelect('自动', 0);
+    // selector[0] = 自动, value=-1
+    addedItems[0].onSelect(addedItems[0].selector[0]);
     assert.equal(hls.currentLevel, -1);
     const prefs = JSON.parse(storage['playerPreferences']);
     assert.equal(prefs.qualityHeight, 0);
@@ -108,9 +111,9 @@ test('无 RESOLUTION 时用推断高度命名档位', () => {
     const addedItems = [];
     sandbox.art = { setting: { add: (item) => addedItems.push(item), items: [] } };
     sandbox.setupQualityMenu(hls);
-    assert.equal(addedItems[0].selector[1], '1080P', '4.5M 推断为 1080P');
-    assert.equal(addedItems[0].selector[2], '720P', '2.5M 推断为 720P');
-    assert.equal(addedItems[0].selector[3], '480P', '1.2M 推断为 480P');
+    assert.equal(addedItems[0].selector[1].html, '1080P', '4.5M 推断为 1080P');
+    assert.equal(addedItems[0].selector[2].html, '720P', '2.5M 推断为 720P');
+    assert.equal(addedItems[0].selector[3].html, '480P', '1.2M 推断为 480P');
 });
 
 test('换源到档位不同的源：重注册新 selector（key 变了）', () => {
@@ -137,5 +140,5 @@ test('换源到档位不同的源：重注册新 selector（key 变了）', () =
     // 源 B：只有 720/480（换源后）
     sandbox.setupQualityMenu({ levels: [{height:720},{height:480}], currentLevel: -1 });
     assert.equal(addedItems.length, 2, '换源后应重注册');
-    assert.equal(JSON.stringify(addedItems[1].selector), JSON.stringify(['自动', '720P', '480P']));
+    assert.equal(JSON.stringify(addedItems[1].selector.map(s=>s.html)), JSON.stringify(['自动', '720P', '480P']));
 });
