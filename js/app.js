@@ -729,16 +729,24 @@ function renderSourceFilterBar() {
         }
     }
 
+    // 本次搜索中失败/超时、未返回数据的源：按钮置灰并标注「未返回」，不参与计数点击。
+    const failedSet = new Set(window.__failedSearchSources || []);
+
     const makeButton = (key, label, count) => {
         const active = key === currentFilter;
         const btn = document.createElement('button');
-        btn.className = 'source-filter-btn' + (active ? ' source-filter-btn-active' : '');
-        btn.textContent = `${label} (${count})`;
-        btn.addEventListener('click', () => {
-            window.currentSourceFilter = key;
-            renderSourceFilterBar();
-            renderSearchResults();
-        });
+        const failed = failedSet.has(key);
+        btn.className = 'source-filter-btn'
+            + (active ? ' source-filter-btn-active' : '')
+            + (failed ? ' opacity-40 cursor-not-allowed' : '');
+        btn.textContent = failed ? `${label}（未返回）` : `${label} (${count})`;
+        if (!failed) {
+            btn.addEventListener('click', () => {
+                window.currentSourceFilter = key;
+                renderSourceFilterBar();
+                renderSearchResults();
+            });
+        }
         return btn;
     };
 
@@ -751,6 +759,12 @@ function renderSourceFilterBar() {
     for (const key of sortedKeys) {
         const label = (typeof API_SITES !== 'undefined' && API_SITES[key]?.name) || key;
         bar.appendChild(makeButton(key, label, counts.get(key)));
+    }
+    // 失败但本次没有任何结果的源（counts 里没有）也要列出，让用户知道该源没返回
+    for (const key of failedSet) {
+        if (counts.has(key)) continue;
+        const label = (typeof API_SITES !== 'undefined' && API_SITES[key]?.name) || key;
+        bar.appendChild(makeButton(key, label, 0));
     }
 }
 
@@ -876,21 +890,36 @@ async function search() {
         // 保存搜索历史
         saveSearchHistory(query);
 
-        // 从所有选中的API源搜索
-        let allResults = [];
-        const searchPromises = selectedAPIs.map(apiId => 
-            searchByAPIAndKeyWord(apiId, query)
+        // 从所有选中的API源搜索。
+        // 单源失败/超时只返回空数组，绝不影响其它源；用 allSettled 聚合，
+        // 失败源单独收集，在结果区轻量标注（置灰/未返回），不弹错误提示。
+        const settled = await Promise.allSettled(
+            selectedAPIs.map(apiId => searchByAPIAndKeyWord(apiId, query))
         );
 
-        // 等待所有搜索请求完成
-        const resultsArray = await Promise.all(searchPromises);
-
-        // 合并所有结果
-        resultsArray.forEach(results => {
+        // 失败/超时的源（rejected 或返回带 __sourceFailed 标记的占位）
+        const failedSources = [];
+        // 合并所有结果；同时记录每个源是否有有效返回，用于筛选栏标注
+        const sourcesWithResults = new Set();
+        let allResults = [];
+        settled.forEach((item, idx) => {
+            const apiId = selectedAPIs[idx];
+            if (item.status === 'rejected') {
+                failedSources.push(apiId);
+                return;
+            }
+            const results = item.value;
+            if (Array.isArray(results) && results.__sourceFailed) {
+                failedSources.push(apiId);
+                return;
+            }
             if (Array.isArray(results) && results.length > 0) {
                 allResults = allResults.concat(results);
+                results.forEach(r => r && r.source_code && sourcesWithResults.add(r.source_code));
             }
         });
+        // 把失败源列表挂到 window，供筛选栏/结果区渲染标注（不引入新的模块级状态）
+        window.__failedSearchSources = failedSources;
 
         // 多源同名片合并：主标题+年份一致的结果合并为一条，
         // 保留所有来源（source_code 数组）；同名不同年份不合并；拿不准不合并。
@@ -925,16 +954,24 @@ async function search() {
             doubanArea.classList.add('hidden');
         }
 
-        // 如果没有结果：不渲染筛选条，给出空态提示
+        // 如果没有结果：不渲染筛选条，给出空态提示。
+        // 全部源都失败/超时 vs 真无结果，文案区分。
         if (!Array.isArray(allResults) || allResults.length === 0) {
+            const failedNames = (window.__failedSearchSources || [])
+                .map(c => (typeof API_SITES !== 'undefined' && API_SITES[c]?.name) || c);
+            const allFailed = failedNames.length > 0;
+            const emptyTitle = allFailed ? '部分数据源暂未响应' : '没有找到匹配的结果';
+            const emptyDesc = allFailed
+                ? `以下来源未返回数据：${failedNames.join('、')}。请稍后重试或更换关键词。`
+                : '请尝试其他关键词或更换数据源';
             document.getElementById('results').innerHTML = `
                 <div class="col-span-full text-center py-16">
                     <svg class="mx-auto h-12 w-12 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" 
                               d="M9.172 16.172a4 4 0 015.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
                     </svg>
-                    <h3 class="mt-2 text-lg font-medium text-gray-400">没有找到匹配的结果</h3>
-                    <p class="mt-1 text-sm text-gray-500">请尝试其他关键词或更换数据源</p>
+                    <h3 class="mt-2 text-lg font-medium text-gray-400">${emptyTitle}</h3>
+                    <p class="mt-1 text-sm text-gray-500">${emptyDesc}</p>
                 </div>
             `;
             const countEl = document.getElementById('searchResultsCount');

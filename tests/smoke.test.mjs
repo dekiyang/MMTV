@@ -1172,3 +1172,81 @@ test('P5：混排时某集只有 share 页无 m3u8 则保留 share 兜底', () =
     assert.equal(eps[1], 'https://host.com/share/bbb', '第2集无 m3u8，保留 share 兜底');
     assert.equal(isDirectM3u8(eps[1]), false);
 });
+
+// ==================== P8：搜索请求层单源容错 ====================
+
+// 构造一个 search.js 沙箱：fetch 按 source_code 决定成功/失败，模拟单源超时或 reject。
+function loadSearchSandbox(fetchImpl) {
+    const searchCode = fs.readFileSync(path.join(ROOT, 'js/search.js'), 'utf8');
+    const sandbox = {
+        console,
+        window: { ProxyAuth: { addAuthToProxyUrl: async (u) => u } },
+        API_SITES: {
+            dyttzy: { name: '电影天堂资源', api: 'http://dyttzy.example/api' },
+            zy360: { name: '360资源', api: 'https://zy360.example/api' },
+            bfzy: { name: '暴风资源', api: 'https://bfzy.example/api' },
+        },
+        API_CONFIG: { search: { path: '?wd=', pagePath: '?wd={query}&pg={page}', headers: {}, maxPages: 1 } },
+        PROXY_URL: '/proxy/',
+        getCustomApiInfo: () => null,
+        fetch: fetchImpl,
+        setTimeout, clearTimeout,
+        AbortController,
+        encodeURIComponent,
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(searchCode, sandbox, { filename: 'js/search.js' });
+    return sandbox;
+}
+
+test('P8：单源 reject/超时时返回 __sourceFailed 占位，不抛异常', async () => {
+    // dyttzy 的 fetch 直接 reject（模拟 AbortError）；zy360 正常返回
+    const sandbox = loadSearchSandbox(async (url) => {
+        if (url.includes('dyttzy')) throw new Error('aborted');
+        return { ok: true, json: async () => ({ pagecount: 1, list: [{ vod_name: '流浪地球2', vod_id: '71142' }] }) };
+    });
+    const dyttzyRes = await sandbox.searchByAPIAndKeyWord('dyttzy', '流浪地球2');
+    assert.ok(Array.isArray(dyttzyRes), '失败源返回数组（而非抛出）');
+    assert.equal(dyttzyRes.__sourceFailed, true, '失败源带 __sourceFailed 标记');
+
+    const zy360Res = await sandbox.searchByAPIAndKeyWord('zy360', '流浪地球2');
+    assert.equal(zy360Res.length, 1, '正常源不受影响，返回结果');
+    assert.equal(zy360Res[0].source_code, 'zy360');
+});
+
+test('P8：allSettled 聚合时单源失败不影响其它源结果合并', async () => {
+    const sandbox = loadSearchSandbox(async (url) => {
+        if (url.includes('dyttzy')) throw new Error('timeout');
+        if (url.includes('bfzy')) throw new Error('network error');
+        return { ok: true, json: async () => ({ pagecount: 1, list: [{ vod_name: '流浪地球2', vod_id: '71142' }] }) };
+    });
+    const settled = await Promise.allSettled(
+        ['dyttzy', 'zy360', 'bfzy'].map(apiId => sandbox.searchByAPIAndKeyWord(apiId, '流浪地球2'))
+    );
+    const failed = [];
+    let all = [];
+    settled.forEach((item, idx) => {
+        if (item.status === 'rejected') { failed.push(['dyttzy','zy360','bfzy'][idx]); return; }
+        const v = item.value;
+        if (v && v.__sourceFailed) { failed.push(['dyttzy','zy360','bfzy'][idx]); return; }
+        if (Array.isArray(v) && v.length) all = all.concat(v);
+    });
+    assert.equal(failed.length, 2, '两个失败源被正确收集');
+    assert.deepEqual(failed.sort(), ['bfzy', 'dyttzy']);
+    assert.equal(all.length, 1, '只有 zy360 的结果被合并');
+    assert.equal(all[0].vod_id, '71142');
+});
+
+test('P8：全部源都失败时 allResults 为空（触发空态）', async () => {
+    const sandbox = loadSearchSandbox(async () => { throw new Error('all down'); });
+    const settled = await Promise.allSettled(
+        ['dyttzy', 'zy360'].map(apiId => sandbox.searchByAPIAndKeyWord(apiId, '流浪地球2'))
+    );
+    let all = [];
+    for (const item of settled) {
+        const v = item.status === 'fulfilled' ? item.value : null;
+        if (Array.isArray(v) && v.length && !v.__sourceFailed) all = all.concat(v);
+    }
+    assert.equal(all.length, 0, '全部失败时无任何结果，应进入空态分支');
+});
