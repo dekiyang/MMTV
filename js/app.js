@@ -35,12 +35,17 @@ function mergeDuplicateTitles(results) {
         const base = { ...group[0] };
         const codes = [];
         const names = [];
+        // 保存每个合并源自己的 vod_id，切换源时用对应源的 id 请求详情，
+        // 不能复用 base 的 vod_id（不同采集站对同一标题的 id 不通用）
+        const vodIds = {};
         for (const it of group) {
             if (it.source_code && !codes.includes(it.source_code)) codes.push(it.source_code);
             if (it.source_name && !names.includes(it.source_name)) names.push(it.source_name);
+            if (it.source_code && it.vod_id != null) vodIds[it.source_code] = it.vod_id;
         }
         base.source_codes = codes;
         base.source_names = names;
+        base.source_vod_ids = vodIds;
         // 兼容按源筛选：source_code 仍指向第一个源（filterResultsBySource 按 source_code 匹配）
         base.source_code = codes[0] || base.source_code;
         base.source_name = names[0] || base.source_name;
@@ -994,6 +999,35 @@ function hookInput() {
 }
 document.addEventListener('DOMContentLoaded', hookInput);
 
+// 根据 sourceCode 构建 /api/detail 的查询参数（内置源 vs 自定义源）
+function buildDetailApiParams(sourceCode) {
+    if (!sourceCode) return '';
+    if (sourceCode.startsWith('custom_')) {
+        const customIndex = sourceCode.replace('custom_', '');
+        const customApi = getCustomApiInfo(customIndex);
+        if (!customApi) return '';
+        if (customApi.detail) {
+            return '&customApi=' + encodeURIComponent(customApi.url) + '&customDetail=' + encodeURIComponent(customApi.detail) + '&source=custom';
+        }
+        return '&customApi=' + encodeURIComponent(customApi.url) + '&source=custom';
+    }
+    return '&source=' + sourceCode;
+}
+
+// 在合并卡的 source_codes 中，找出当前 sourceCode 所属的合并结果条目，
+// 并返回该源自己的 vod_id（合并时保存到 source_vod_ids）。
+// 不同采集站对同一标题的 vod_id 不通用，切换源时必须用对应源的 id 请求详情。
+function findMergedSourceItem(sourceCode) {
+    if (!Array.isArray(window.lastSearchResults)) return null;
+    for (const item of window.lastSearchResults) {
+        if (!Array.isArray(item.source_codes)) continue;
+        if (!item.source_codes.includes(sourceCode)) continue;
+        const sourceId = item.source_vod_ids?.[sourceCode] ?? item.vod_id;
+        return { item, sourceId };
+    }
+    return null;
+}
+
 // 显示详情 - 修改为支持自定义API
 async function showDetails(id, vod_name, sourceCode) {
     // 密码保护校验
@@ -1010,27 +1044,11 @@ async function showDetails(id, vod_name, sourceCode) {
 
     showLoading();
     try {
-        // 构建API参数
-        let apiParams = '';
-
-        // 处理自定义API源
-        if (sourceCode.startsWith('custom_')) {
-            const customIndex = sourceCode.replace('custom_', '');
-            const customApi = getCustomApiInfo(customIndex);
-            if (!customApi) {
-                showToast('自定义API配置无效', 'error');
-                hideLoading();
-                return;
-            }
-            // 传递 detail 字段
-            if (customApi.detail) {
-                apiParams = '&customApi=' + encodeURIComponent(customApi.url) + '&customDetail=' + encodeURIComponent(customApi.detail) + '&source=custom';
-            } else {
-                apiParams = '&customApi=' + encodeURIComponent(customApi.url) + '&source=custom';
-            }
-        } else {
-            // 内置API
-            apiParams = '&source=' + sourceCode;
+        const apiParams = buildDetailApiParams(sourceCode);
+        if (!apiParams) {
+            showToast('自定义API配置无效', 'error');
+            hideLoading();
+            return;
         }
 
         // Add a timestamp to prevent caching
@@ -1087,7 +1105,32 @@ async function showDetails(id, vod_name, sourceCode) {
             currentEpisodes = data.episodes;
             currentEpisodeIndex = 0;
 
+            // 若合并卡还包含其它源，在详情弹窗顶部展示「切换来源」按钮，
+            // 避免用户回到搜索结果页重新筛选。切换时用各源自己的 vod_id 请求详情。
+            const merged = findMergedSourceItem(sourceCode);
+            const mergedItem = merged?.item || null;
+            const alternativeCodes = Array.isArray(mergedItem?.source_codes)
+                ? mergedItem.source_codes.filter(c => c && c !== sourceCode)
+                : [];
+            const alternativeIds = {};
+            for (const code of alternativeCodes) {
+                alternativeIds[code] = mergedItem?.source_vod_ids?.[code] ?? id;
+            }
+
+            let switchSourceHtml = '';
+            if (alternativeCodes.length > 0) {
+                switchSourceHtml = `<div class="flex flex-wrap items-center gap-2 mb-4">`;
+                switchSourceHtml += `<span class="text-gray-500 text-xs">切换来源：</span>`;
+                for (const code of alternativeCodes) {
+                    const name = (typeof API_SITES !== 'undefined' && API_SITES[code]?.name) || code;
+                    const altId = alternativeIds[code];
+                    switchSourceHtml += `<button onclick="showDetails('${altId}','${(vod_name || '').replace(/'/g, "\\'")}','${code}')" class="px-2 py-1 bg-[#333] hover:bg-[#444] border border-[#444] rounded text-xs transition-colors">${name}</button>`;
+                }
+                switchSourceHtml += `</div>`;
+            }
+
             modalContent.innerHTML = `
+                ${switchSourceHtml}
                 ${detailInfoHtml}
                 <div class="flex flex-wrap items-center justify-between mb-4 gap-2">
                     <div class="flex items-center gap-2">
@@ -1109,12 +1152,24 @@ async function showDetails(id, vod_name, sourceCode) {
                 </div>
             `;
         } else {
-            modalContent.innerHTML = `
-                <div class="text-center py-8">
-                    <div class="text-red-400 mb-2">❌ 未找到播放资源</div>
-                    <div class="text-gray-500 text-sm">该视频可能暂时无法播放，请尝试其他视频</div>
-                </div>
-            `;
+            // 详情无播放地址：不只是显示「未找到播放资源」。
+            // 若合并卡还包含其它源，逐个尝试这些源的详情（用各源自己的 vod_id），
+            // 找到有播放地址的即展示一键切换按钮；若全部源都拿不到播放地址，明确列出失败原因。
+            const merged = findMergedSourceItem(sourceCode);
+            const mergedItem = merged?.item || null;
+            const alternativeCodes = Array.isArray(mergedItem?.source_codes)
+                ? mergedItem.source_codes.filter(c => c && c !== sourceCode)
+                : [];
+            // 每个备选源自己的 vod_id（合并时保存到 source_vod_ids）
+            const alternativeIds = {};
+            for (const code of alternativeCodes) {
+                alternativeIds[code] = mergedItem?.source_vod_ids?.[code] ?? id;
+            }
+
+            modalContent.innerHTML = await renderNoEpisodesContent({
+                id, vodName: vod_name, currentSourceCode: sourceCode, currentSourceName: data.videoInfo?.source_name,
+                alternativeCodes, alternativeIds, mergedItem,
+            });
         }
 
         modal.classList.remove('hidden');
@@ -1124,6 +1179,66 @@ async function showDetails(id, vod_name, sourceCode) {
     } finally {
         hideLoading();
     }
+}
+
+// 渲染「无播放资源」提示：优先给出可切换的可用源，否则明确列出失败原因。
+// 独立成函数便于 smoke 测试直接调用（jsdom/vm 环境不依赖真实 DOM）。
+async function renderNoEpisodesContent({ id, vodName, currentSourceCode, currentSourceName, alternativeCodes = [], alternativeIds = {}, mergedItem = null }) {
+    const currentName = currentSourceName || (typeof API_SITES !== 'undefined' && API_SITES[currentSourceCode]?.name) || currentSourceCode;
+
+    // 逐个尝试其它合并源（用各源自己的 vod_id），收集成功/失败结果
+    const attempts = [];
+    for (const code of alternativeCodes) {
+        const name = (typeof API_SITES !== 'undefined' && API_SITES[code]?.name) || code;
+        const sourceId = alternativeIds[code] ?? id;
+        try {
+            const apiParams = buildDetailApiParams(code);
+            if (!apiParams) {
+                attempts.push({ code, name, ok: false, reason: '自定义源配置无效' });
+                continue;
+            }
+            const resp = await fetch(`/api/detail?id=${encodeURIComponent(sourceId)}${apiParams}&_t=${Date.now()}`);
+            const data = await resp.json();
+            if (data.episodes && data.episodes.length > 0) {
+                attempts.push({ code, name, ok: true, sourceId, episodes: data.episodes, videoInfo: data.videoInfo });
+            } else {
+                attempts.push({ code, name, ok: false, reason: data.msg || '详情无播放地址' });
+            }
+        } catch (e) {
+            attempts.push({ code, name, ok: false, reason: String(e?.message || e) });
+        }
+    }
+
+    const working = attempts.filter(a => a.ok);
+    const failed = attempts.filter(a => !a.ok);
+
+    let html = `<div class="text-center py-8">`;
+    html += `<div class="text-red-400 mb-2">❌「${currentName}」未找到播放资源</div>`;
+
+    if (working.length > 0) {
+        html += `<div class="text-gray-400 text-sm mb-3">该源暂无播放地址，以下合并来源可用：</div>`;
+        html += `<div class="flex flex-wrap justify-center gap-2">`;
+        for (const a of working) {
+            const safeId = String(a.sourceId ?? id).replace(/'/g, "\\'");
+            const safeName = (vodName || '').replace(/'/g, "\\'");
+            html += `<button onclick="showDetails('${safeId}','${safeName}','${a.code}')" class="px-4 py-2 bg-green-600 hover:bg-green-700 text-white rounded-lg text-sm transition-colors">▶ 切换到 ${a.name}</button>`;
+        }
+        html += `</div>`;
+    } else {
+        html += `<div class="text-gray-500 text-sm mb-3">该视频可能暂时无法播放，请尝试其他视频</div>`;
+    }
+
+    if (failed.length > 0) {
+        html += `<div class="mt-4 text-left">`;
+        html += `<div class="text-gray-500 text-xs mb-1">其它来源也无法播放：</div>`;
+        for (const f of failed) {
+            html += `<div class="text-gray-600 text-xs">· ${f.name}：${f.reason}</div>`;
+        }
+        html += `</div>`;
+    }
+
+    html += `</div>`;
+    return html;
 }
 
 // 更新播放视频函数，修改为使用/watch路径而不是直接打开player.html

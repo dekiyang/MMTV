@@ -886,3 +886,120 @@ test('P3-7：/api/ 请求在密码未验证时抛出明确错误而非返回 und
 
     await assert.rejects(() => sandbox.window.fetch('/api/search?wd=test'), /密码未验证/);
 });
+
+// ==================== P4：详情无播放地址时的回退提示 ====================
+
+// 用 vm 加载 app.js 中的 mergeDuplicateTitles 与 renderNoEpisodesContent，
+// 模拟「dyttzy 详情无播放地址、合并卡还包含 zy360 可用源」的场景。
+function loadAppHelpers() {
+    const appCode = fs.readFileSync(path.join(ROOT, 'js/app.js'), 'utf8');
+    const sandbox = {
+        console,
+        window: { lastSearchResults: [], currentSourceFilter: 'all' },
+        localStorage: { getItem: () => null, setItem: () => {} },
+        API_SITES: {
+            dyttzy: { name: '电影天堂资源' },
+            zy360: { name: '360资源' },
+            bfzy: { name: '暴风资源' },
+            ruyi: { name: '如意资源' },
+        },
+        API_CONFIG: { search: { path: '', pagePath: '', headers: {}, maxPages: 5 } },
+        PROXY_URL: '/proxy/',
+        getCustomApiInfo: () => null,
+        fetch: async () => ({ ok: true, json: async () => ({ episodes: [], msg: '获取到的详情内容无效' }) }),
+        Date,
+        encodeURIComponent,
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+
+    // mergeDuplicateTitles 依赖 search.js 里的 titleDedupKey，先加载 search.js
+    vm.runInContext(fs.readFileSync(path.join(ROOT, 'js/search.js'), 'utf8'), sandbox, { filename: 'js/search.js' });
+
+    // 提取需要的函数（支持 async function；括号匹配到顶层的换行 + 右大括号）
+    const extract = (name) => {
+        const re = new RegExp(`(?:async\\s+)?function\\s+${name}\\([^)]*\\)\\s*\\{[\\s\\S]*?\\n\\}`);
+        const m = appCode.match(re);
+        if (!m) throw new Error(`${name} 未找到`);
+        vm.runInContext(m[0], sandbox);
+    };
+    extract('mergeDuplicateTitles');
+    extract('buildDetailApiParams');
+    extract('findMergedSourceItem');
+    extract('renderNoEpisodesContent');
+    return sandbox;
+}
+
+test('P4：合并卡保存各源自己的 vod_id，切换源时不串用 base 的 id', () => {
+    const ctx = loadAppHelpers();
+    const merged = ctx.mergeDuplicateTitles([
+        { vod_name: '三体(2024)', source_code: 'zy360', source_name: '360资源', vod_id: '58434' },
+        { vod_name: '三体（2024）', source_code: 'dyttzy', source_name: '电影天堂资源', vod_id: '12345' },
+    ]);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].source_vod_ids.zy360, '58434');
+    assert.equal(merged[0].source_vod_ids.dyttzy, '12345');
+    assert.equal(merged[0].source_code, 'zy360');
+    assert.equal(merged[0].vod_id, '58434');
+});
+
+test('P4：findMergedSourceItem 按当前 sourceCode 返回该源自己的 vod_id', () => {
+    const ctx = loadAppHelpers();
+    ctx.window.lastSearchResults = [
+        {
+            vod_name: '三体(2024)', source_code: 'zy360', source_name: '360资源', vod_id: '58434',
+            source_codes: ['zy360', 'dyttzy'], source_names: ['360资源', '电影天堂资源'],
+            source_vod_ids: { zy360: '58434', dyttzy: '12345' },
+        },
+    ];
+    const base = ctx.findMergedSourceItem('zy360');
+    assert.equal(base.sourceId, '58434');
+    const dyttzy = ctx.findMergedSourceItem('dyttzy');
+    assert.equal(dyttzy.sourceId, '12345', '切换到 dyttzy 时应使用 dyttzy 自己的 vod_id');
+});
+
+test('P4：renderNoEpisodesContent 在有可用合并源时输出一键切换按钮', async () => {
+    const ctx = loadAppHelpers();
+    // 模拟 fetch：对 zy360 返回有播放地址，对 dyttzy 返回空
+    ctx.fetch = async (url) => {
+        if (url.includes('source=zy360')) {
+            return { ok: true, json: async () => ({ episodes: ['https://example.com/index.m3u8'], videoInfo: { source_name: '360资源' } }) };
+        }
+        return { ok: true, json: async () => ({ episodes: [], msg: '获取到的详情内容无效' }) };
+    };
+
+    const html = await ctx.renderNoEpisodesContent({
+        id: '12345', vodName: '三体', currentSourceCode: 'dyttzy', currentSourceName: '电影天堂资源',
+        alternativeCodes: ['zy360'], alternativeIds: { zy360: '58434' },
+    });
+
+    assert.match(html, /电影天堂资源.*未找到播放资源/, '应明确指出是哪个源没有播放资源');
+    assert.match(html, /切换到 360资源/, '应给出可用源的一键切换按钮');
+    assert.match(html, /showDetails\('58434'/, '切换按钮应使用 zy360 自己的 vod_id');
+});
+
+test('P4：renderNoEpisodesContent 在所有源都失败时列出每个源的原因', async () => {
+    const ctx = loadAppHelpers();
+    ctx.fetch = async () => ({ ok: true, json: async () => ({ episodes: [], msg: '详情无播放地址' }) });
+
+    const html = await ctx.renderNoEpisodesContent({
+        id: '12345', vodName: '三体', currentSourceCode: 'dyttzy', currentSourceName: '电影天堂资源',
+        alternativeCodes: ['zy360', 'bfzy'], alternativeIds: { zy360: '58434', bfzy: '67890' },
+    });
+
+    assert.match(html, /其它来源也无法播放/, '应列出失败的其它来源');
+    assert.match(html, /360资源：详情无播放地址/, '应包含每个源的具体失败原因');
+    assert.match(html, /暴风资源：详情无播放地址/, '应包含每个源的具体失败原因');
+});
+
+test('P4：renderNoEpisodesContent 无合并源时保持原有空态提示', async () => {
+    const ctx = loadAppHelpers();
+    const html = await ctx.renderNoEpisodesContent({
+        id: '12345', vodName: '三体', currentSourceCode: 'dyttzy', currentSourceName: '电影天堂资源',
+        alternativeCodes: [], alternativeIds: {},
+    });
+
+    assert.match(html, /未找到播放资源/);
+    assert.match(html, /该视频可能暂时无法播放/);
+    assert.doesNotMatch(html, /切换来源/);
+});
