@@ -925,7 +925,9 @@ function loadAppHelpers() {
     };
     extract('mergeDuplicateTitles');
     extract('buildDetailApiParams');
-    extract('findMergedSourceItem');
+    extract('cardDefaultSource');
+    extract('sourceIdForCard');
+    extract('renderCardSourceBadges');
     extract('renderNoEpisodesContent');
     return sandbox;
 }
@@ -943,19 +945,61 @@ test('P4：合并卡保存各源自己的 vod_id，切换源时不串用 base �
     assert.equal(merged[0].vod_id, '58434');
 });
 
-test('P4：findMergedSourceItem 按当前 sourceCode 返回该源自己的 vod_id', () => {
+test('P7：cardDefaultSource 按 source_codes[0] 取默认源与对应 id', () => {
     const ctx = loadAppHelpers();
-    ctx.window.lastSearchResults = [
-        {
-            vod_name: '三体(2024)', source_code: 'zy360', source_name: '360资源', vod_id: '58434',
-            source_codes: ['zy360', 'dyttzy'], source_names: ['360资源', '电影天堂资源'],
-            source_vod_ids: { zy360: '58434', dyttzy: '12345' },
-        },
-    ];
-    const base = ctx.findMergedSourceItem('zy360');
-    assert.equal(base.sourceId, '58434');
-    const dyttzy = ctx.findMergedSourceItem('dyttzy');
-    assert.equal(dyttzy.sourceId, '12345', '切换到 dyttzy 时应使用 dyttzy 自己的 vod_id');
+    const card = {
+        vod_name: '流浪地球2', vod_id: '71142', source_code: 'zy360',
+        source_codes: ['zy360', 'bfzy', 'dyttzy', 'ruyi'],
+        source_vod_ids: { zy360: '71142', bfzy: '48499', dyttzy: '40510', ruyi: '6573' },
+    };
+    const def = ctx.cardDefaultSource(card);
+    assert.equal(def.sourceCode, 'zy360');
+    assert.equal(def.sourceId, '71142', '默认源 id 取自 source_vod_ids[zy360]');
+
+    // 单源卡：没有 source_codes 时回退自身 source_code / vod_id
+    const single = ctx.cardDefaultSource({ vod_name: '让子弹飞', vod_id: '68154', source_code: 'dyttzy' });
+    assert.equal(single.sourceCode, 'dyttzy');
+    assert.equal(single.sourceId, '68154');
+});
+
+test('P7：sourceIdForCard 只在当前卡的 source_vod_ids 内取 id，不串到其它卡', () => {
+    const ctx = loadAppHelpers();
+    // 「流浪地球2」卡（base zy360）
+    const card2 = {
+        vod_name: '流浪地球2', vod_id: '71142', source_code: 'zy360',
+        source_codes: ['zy360', 'bfzy', 'dyttzy', 'ruyi'],
+        source_vod_ids: { zy360: '71142', bfzy: '48499', dyttzy: '40510', ruyi: '6573' },
+    };
+    assert.equal(ctx.sourceIdForCard(card2, 'dyttzy'), '40510', '取当前卡的 dyttzy id');
+    assert.equal(ctx.sourceIdForCard(card2, 'bfzy'), '48499');
+    // 当前卡不含的源返回空，不会去 lastSearchResults 里乱找
+    assert.equal(ctx.sourceIdForCard(card2, 'ffzy'), '', '当前卡不含 ffzy，返回空');
+
+    // 「流浪地球」卡（base zy360，dyttzy id 是 2354）——验证两卡互不串
+    const card1 = {
+        vod_name: '流浪地球', vod_id: '22928', source_code: 'zy360',
+        source_codes: ['zy360', 'bfzy', 'dyttzy', 'ruyi'],
+        source_vod_ids: { zy360: '22928', bfzy: '20717', dyttzy: '2354', ruyi: '15971' },
+    };
+    assert.equal(ctx.sourceIdForCard(card1, 'dyttzy'), '2354', '流浪地球卡的 dyttzy id 与流浪地球2 不同');
+});
+
+test('P7：renderCardSourceBadges 为合并卡渲染所有来源徽标，默认源高亮', () => {
+    const ctx = loadAppHelpers();
+    const card = {
+        vod_name: '流浪地球2', vod_id: '71142', source_code: 'zy360', __renderIndex: 3,
+        source_codes: ['zy360', 'bfzy', 'dyttzy', 'ruyi'],
+        source_vod_ids: { zy360: '71142', bfzy: '48499', dyttzy: '40510', ruyi: '6573' },
+    };
+    const html = ctx.renderCardSourceBadges(card, '流浪地球2');
+    // 四个源名都出现
+    for (const name of ['360资源', '暴风资源', '电影天堂资源', '如意资源']) {
+        assert.ok(html.includes(name), `徽标应包含 ${name}`);
+    }
+    // 每个徽标可点击，携带 cardIndex 与对应 source_code
+    assert.ok(html.includes("showCardSource(this.dataset.cardIndex,'dyttzy')"), '点 dyttzy 徽标应调用 showCardSource(cardIndex, dyttzy)');
+    assert.ok(html.includes('data-card-index="3"'), '徽标应携带渲染序号 3');
+    assert.ok(html.includes('bg-blue-600'), '默认源 zy360 应有高亮样式');
 });
 
 test('P6：同源多条不同片不合并，各自成独立卡（流浪地球2 vs 再次冒险）', () => {
