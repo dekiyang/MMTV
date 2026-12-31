@@ -720,14 +720,12 @@ function renderSourceFilterBar() {
     // 计数口径：合并后的一条卡可能属于多个 source_code（source_codes 数组），
     // 每个源各计一次；未合并的单源卡按 source_code 计一次。
     const counts = new Map();
-    const sampleByCode = new Map();
     for (const item of window.lastSearchResults) {
         const codes = Array.isArray(item.source_codes) && item.source_codes.length > 0
             ? item.source_codes
             : [item.source_code || ''];
         for (const key of codes) {
             counts.set(key, (counts.get(key) || 0) + 1);
-            if (!sampleByCode.has(key)) sampleByCode.set(key, item);
         }
     }
 
@@ -746,11 +744,13 @@ function renderSourceFilterBar() {
 
     bar.innerHTML = '';
     bar.appendChild(makeButton('all', '全部', window.lastSearchResults.length));
-    // 按条数从多到少排列各源，与结果卡片里的来源徽标文案一致
+    // 按条数从多到少排列各源；按钮标签统一用源配置名（API_SITES[key].name），
+    // 不能用样本卡的 source_name——合并卡的 source_name 是 base 第一个源的名字，
+    // 会导致四个按钮标签都显示成同一个源。
     const sortedKeys = [...counts.keys()].sort((a, b) => counts.get(b) - counts.get(a));
     for (const key of sortedKeys) {
-        const sample = sampleByCode.get(key);
-        bar.appendChild(makeButton(key, sample?.source_name || key, counts.get(key)));
+        const label = (typeof API_SITES !== 'undefined' && API_SITES[key]?.name) || key;
+        bar.appendChild(makeButton(key, label, counts.get(key)));
     }
 }
 
@@ -776,15 +776,17 @@ function renderSearchResults() {
     }
 
     // 添加XSS保护，使用textContent和属性转义
-    resultsDiv.innerHTML = filtered.map(item => {
+    // 记录当前渲染的卡列表与每张卡的渲染序号，供卡片点击/徽标点击按索引取回卡对象。
+    window.__currentRenderedCards = filtered;
+    resultsDiv.innerHTML = filtered.map((item, index) => {
+        item.__renderIndex = index;
         const safeId = item.vod_id ? item.vod_id.toString().replace(/[^\w-]/g, '') : '';
         const safeName = (item.vod_name || '').toString()
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;');
-        const sourceInfo = item.source_name ?
-            `<span class="bg-[#222] text-xs px-1.5 py-0.5 rounded-full">${item.source_name}</span>` : '';
-        const sourceCode = item.source_code || '';
+        // 多源徽标：展示该卡所有 source_codes 对应源名，点哪个徽标走哪个源
+        const badgesHtml = renderCardSourceBadges(item, safeName);
 
         // 添加API URL属性，用于详情获取
         const apiUrlAttr = item.api_url ?
@@ -795,7 +797,7 @@ function renderSearchResults() {
 
         return `
                 <div class="card-hover bg-[#111] rounded-lg overflow-hidden cursor-pointer transition-all hover:scale-[1.02] h-full shadow-sm hover:shadow-md" 
-                     onclick="showDetails('${safeId}','${safeName}','${sourceCode}')" ${apiUrlAttr}>
+                     onclick="openCardDetails(${index})" ${apiUrlAttr}>
                     <div class="flex h-full">
                         ${hasCover ? `
                         <div class="relative flex-shrink-0 search-card-img-container">
@@ -826,7 +828,7 @@ function renderSearchResults() {
                             </div>
                             
                             <div class="flex justify-between items-center mt-1 pt-1 border-t border-gray-800">
-                                ${sourceInfo ? `<div>${sourceInfo}</div>` : '<div></div>'}
+                                ${badgesHtml ? `<div class="flex flex-wrap gap-1">${badgesHtml}</div>` : '<div></div>'}
                             </div>
                         </div>
                     </div>
@@ -1047,18 +1049,100 @@ function buildDetailApiParams(sourceCode) {
     return '&source=' + sourceCode;
 }
 
-// 在合并卡的 source_codes 中，找出当前 sourceCode 所属的合并结果条目，
-// 并返回该源自己的 vod_id（合并时保存到 source_vod_ids）。
-// 不同采集站对同一标题的 vod_id 不通用，切换源时必须用对应源的 id 请求详情。
-function findMergedSourceItem(sourceCode) {
-    if (!Array.isArray(window.lastSearchResults)) return null;
-    for (const item of window.lastSearchResults) {
-        if (!Array.isArray(item.source_codes)) continue;
-        if (!item.source_codes.includes(sourceCode)) continue;
-        const sourceId = item.source_vod_ids?.[sourceCode] ?? item.vod_id;
-        return { item, sourceId };
+// 取一张卡实际要走的「默认源」与对应 vod_id。
+// 规则（可解释）：
+//   1) 卡上 source_codes 按合并顺序（即各源首次出现的顺序）排列；
+//   2) 默认走 source_codes[0]，其对应 id 为 source_vod_ids[source_codes[0]]，
+//      没有则回退到卡自身的 vod_id；
+//   3) 这样卡片主体点击是确定的、可预期的，而不是依赖某条归一化排序里
+//      碰巧谁排在前面；用户想换源时点徽标或详情里的「切换来源」。
+function cardDefaultSource(card) {
+    if (!card) return { sourceCode: '', sourceId: '' };
+    const codes = Array.isArray(card.source_codes) && card.source_codes.length > 0
+        ? card.source_codes
+        : [card.source_code].filter(Boolean);
+    const sourceCode = codes[0] || card.source_code || '';
+    const sourceId = (card.source_vod_ids && sourceCode && card.source_vod_ids[sourceCode] != null)
+        ? card.source_vod_ids[sourceCode]
+        : card.vod_id;
+    return { sourceCode, sourceId };
+}
+
+// 在当前卡的 source_vod_ids 内，按 sourceCode 取该卡自己的 vod_id。
+// 只查当前卡，绝不遍历 lastSearchResults——避免「流浪地球2」卡片切换到
+// 「流浪地球」卡片的 id 这种串卡。
+function sourceIdForCard(card, sourceCode) {
+    if (!card || !sourceCode) return '';
+    if (Array.isArray(card.source_codes) && !card.source_codes.includes(sourceCode)) {
+        return '';
     }
-    return null;
+    if (card.source_vod_ids && card.source_vod_ids[sourceCode] != null) {
+        return card.source_vod_ids[sourceCode];
+    }
+    // 单源卡：自身 vod_id 即该源 id
+    if ((card.source_code || '') === sourceCode) return card.vod_id;
+    return '';
+}
+
+// 把一张卡的 source_codes 渲染成一组可点击的来源徽标。
+// 点哪个徽标就用该卡 source_vod_ids 里对应源的 id 进详情（showCardSource）。
+function renderCardSourceBadges(card, safeName) {
+    const codes = Array.isArray(card.source_codes) && card.source_codes.length > 0
+        ? card.source_codes
+        : [card.source_code].filter(Boolean);
+    if (codes.length === 0) return '';
+    const { sourceCode: defCode } = cardDefaultSource(card);
+    return codes.map(code => {
+        const name = (typeof API_SITES !== 'undefined' && API_SITES[code]?.name) || code;
+        const safeNameAttr = safeName.replace(/'/g, "\\'");
+        const isDefault = code === defCode;
+        return `<span onclick="event.stopPropagation(); showCardSource(this.dataset.cardIndex,'${code}')"
+            data-card-index="${card.__renderIndex ?? ''}"
+            data-source-code="${code}"
+            title="用 ${name} 播放"
+            class="cursor-pointer text-xs px-1.5 py-0.5 rounded-full ${isDefault ? 'bg-blue-600 text-white' : 'bg-[#222] text-gray-300 hover:bg-[#333]'} transition-colors">${name}</span>`;
+    }).join('');
+}
+
+// 点卡片徽标：定位到渲染时记录的当前卡，取该卡对应源的 id 进详情。
+// 由 renderSearchResults 把当前结果列表挂到 window，按渲染序号索引。
+function showCardSource(cardIndex, sourceCode) {
+    const list = window.__currentRenderedCards || [];
+    const card = list[Number(cardIndex)];
+    if (!card) {
+        showToast('未找到该卡片数据', 'error');
+        return;
+    }
+    const sourceId = sourceIdForCard(card, sourceCode);
+    if (!sourceId) {
+        showToast('该来源在本卡片下没有可用条目', 'error');
+        return;
+    }
+    window.__currentDetailCard = card;
+    showDetails(sourceId, card.vod_name || '', sourceCode);
+}
+
+// 卡片主体点击：用该卡的默认源（cardDefaultSource）进详情，并记录当前卡。
+function openCardDetails(cardIndex) {
+    const list = window.__currentRenderedCards || [];
+    const card = list[Number(cardIndex)];
+    if (!card) {
+        showToast('未找到该卡片数据', 'error');
+        return;
+    }
+    const { sourceCode, sourceId } = cardDefaultSource(card);
+    if (!sourceId) {
+        showToast('该卡片没有可用条目', 'error');
+        return;
+    }
+    window.__currentDetailCard = card;
+    showDetails(sourceId, card.vod_name || '', sourceCode);
+}
+
+// 详情弹窗里「切换来源」：保持当前卡不变，只换源与对应 id。
+function switchDetailSource(id, vod_name, sourceCode) {
+    // 当前卡仍在 window.__currentDetailCard，showDetails 会复用它取备选源 id
+    showDetails(id, vod_name, sourceCode);
 }
 
 // 显示详情 - 修改为支持自定义API
@@ -1074,6 +1158,12 @@ async function showDetails(id, vod_name, sourceCode) {
         showToast('视频ID无效', 'error');
         return;
     }
+
+    // 当前详情对应的「卡」：由卡片点击/徽标点击/切换来源时显式传入，
+    // 切换来源只在当前卡的 source_vod_ids 内取 id，不遍历 lastSearchResults。
+    // 缺省为 null（单源卡或外部直接调用 showDetails）。
+    const currentCard = window.__currentDetailCard || null;
+    window.__currentDetailCard = currentCard;
 
     showLoading();
     try {
@@ -1138,16 +1228,15 @@ async function showDetails(id, vod_name, sourceCode) {
             currentEpisodes = data.episodes;
             currentEpisodeIndex = 0;
 
-            // 若合并卡还包含其它源，在详情弹窗顶部展示「切换来源」按钮，
-            // 避免用户回到搜索结果页重新筛选。切换时用各源自己的 vod_id 请求详情。
-            const merged = findMergedSourceItem(sourceCode);
-            const mergedItem = merged?.item || null;
+            // 若当前卡还包含其它源，在详情弹窗顶部展示「切换来源」按钮。
+            // 只在当前卡的 source_vod_ids 内取 id，不遍历 lastSearchResults，杜绝串卡。
+            const mergedItem = currentCard;
             const alternativeCodes = Array.isArray(mergedItem?.source_codes)
                 ? mergedItem.source_codes.filter(c => c && c !== sourceCode)
                 : [];
             const alternativeIds = {};
             for (const code of alternativeCodes) {
-                alternativeIds[code] = mergedItem?.source_vod_ids?.[code] ?? id;
+                alternativeIds[code] = sourceIdForCard(mergedItem, code) || id;
             }
 
             let switchSourceHtml = '';
@@ -1157,7 +1246,7 @@ async function showDetails(id, vod_name, sourceCode) {
                 for (const code of alternativeCodes) {
                     const name = (typeof API_SITES !== 'undefined' && API_SITES[code]?.name) || code;
                     const altId = alternativeIds[code];
-                    switchSourceHtml += `<button onclick="showDetails('${altId}','${(vod_name || '').replace(/'/g, "\\'")}','${code}')" class="px-2 py-1 bg-[#333] hover:bg-[#444] border border-[#444] rounded text-xs transition-colors">${name}</button>`;
+                    switchSourceHtml += `<button onclick="switchDetailSource('${altId}','${(vod_name || '').replace(/'/g, "\\'")}','${code}')" class="px-2 py-1 bg-[#333] hover:bg-[#444] border border-[#444] rounded text-xs transition-colors">${name}</button>`;
                 }
                 switchSourceHtml += `</div>`;
             }
@@ -1186,17 +1275,16 @@ async function showDetails(id, vod_name, sourceCode) {
             `;
         } else {
             // 详情无播放地址：不只是显示「未找到播放资源」。
-            // 若合并卡还包含其它源，逐个尝试这些源的详情（用各源自己的 vod_id），
+            // 若当前卡还包含其它源，逐个尝试这些源的详情（用各源自己的 vod_id），
             // 找到有播放地址的即展示一键切换按钮；若全部源都拿不到播放地址，明确列出失败原因。
-            const merged = findMergedSourceItem(sourceCode);
-            const mergedItem = merged?.item || null;
+            const mergedItem = currentCard;
             const alternativeCodes = Array.isArray(mergedItem?.source_codes)
                 ? mergedItem.source_codes.filter(c => c && c !== sourceCode)
                 : [];
-            // 每个备选源自己的 vod_id（合并时保存到 source_vod_ids）
+            // 每个备选源自己的 vod_id（只在当前卡的 source_vod_ids 内取）
             const alternativeIds = {};
             for (const code of alternativeCodes) {
-                alternativeIds[code] = mergedItem?.source_vod_ids?.[code] ?? id;
+                alternativeIds[code] = sourceIdForCard(mergedItem, code) || id;
             }
 
             modalContent.innerHTML = await renderNoEpisodesContent({
