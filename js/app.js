@@ -27,18 +27,51 @@ function mergeDuplicateTitles(results) {
     }
     const merged = [];
     for (const group of groups.values()) {
-        if (group.length === 1) {
-            merged.push(group[0]);
+        // 同 key 下先按 (source_code, vod_id) 去重——真正的「同源同片」重复才合并。
+        // 同源不同片（如 dyttzy「流浪地球2」40510 与「流浪地球2：再次冒险」31431，
+        // getMainTitle 取最长片段使 dedup key 相同，但年份/内容不同）各自成独立卡，
+        // 不合并：合并只会让后者覆盖 source_vod_ids、卡片标题与详情错位。
+        const seen = new Map();
+        const deduped = [];
+        for (const it of group) {
+            const uid = `${it.source_code || ''}::${it.vod_id ?? ''}`;
+            if (!seen.has(uid)) {
+                seen.set(uid, true);
+                deduped.push(it);
+            }
+        }
+        // 同 key 下只剩一个源的多条时（无法跨源合并），按源分组取每源第一条成卡
+        const sourceCodes = [...new Set(deduped.map(it => it.source_code || ''))];
+        if (sourceCodes.length <= 1) {
+            // 单源多条不同片：直接全部保留为独立卡，不做任何合并
+            for (const it of deduped) merged.push(it);
             continue;
         }
-        // 合并：以第一条为基底，收集所有 source_code
-        const base = { ...group[0] };
+        // 跨源合并：每源只取其第一条作为该源的代表，避免同源多条把 base 顶掉
+        const firstPerSource = [];
+        const used = new Set();
+        for (const it of deduped) {
+            const c = it.source_code || '';
+            if (!used.has(c)) {
+                used.add(c);
+                firstPerSource.push(it);
+            }
+        }
+        // 同源的其它影片（如 dyttzy「再次冒险」）不并入跨源卡，单独成卡保留，
+        // 否则用户搜「流浪地球2」会丢掉「再次冒险」这部片
+        const firstUid = new Set(firstPerSource.map(it => `${it.source_code || ''}::${it.vod_id ?? ''}`));
+        for (const it of deduped) {
+            const uid = `${it.source_code || ''}::${it.vod_id ?? ''}`;
+            if (!firstUid.has(uid)) merged.push(it);
+        }
+        // 以第一条为基底，收集所有 source_code
+        const base = { ...firstPerSource[0] };
         const codes = [];
         const names = [];
         // 保存每个合并源自己的 vod_id，切换源时用对应源的 id 请求详情，
         // 不能复用 base 的 vod_id（不同采集站对同一标题的 id 不通用）
         const vodIds = {};
-        for (const it of group) {
+        for (const it of firstPerSource) {
             if (it.source_code && !codes.includes(it.source_code)) codes.push(it.source_code);
             if (it.source_name && !names.includes(it.source_name)) names.push(it.source_name);
             if (it.source_code && it.vod_id != null) vodIds[it.source_code] = it.vod_id;
@@ -49,7 +82,7 @@ function mergeDuplicateTitles(results) {
         // 兼容按源筛选：source_code 仍指向第一个源（filterResultsBySource 按 source_code 匹配）
         base.source_code = codes[0] || base.source_code;
         base.source_name = names[0] || base.source_name;
-        base._mergedCount = group.length;
+        base._mergedCount = firstPerSource.length;
         merged.push(base);
     }
     return merged;
