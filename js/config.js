@@ -25,7 +25,8 @@ const API_SITES = {
     dyttzy: {
         api: 'http://caiji.dyttzyapi.com/api.php/provide/vod',
         name: '电影天堂资源',
-        detail: 'http://caiji.dyttzyapi.com', 
+        // 不设 detail：HTML 详情页（/index.php/vod/detail/id/{id}.html）被反爬验证码拦截，
+        // 通用正则匹配不到 m3u8；JSON 接口 ?ac=videolist&ids={id} 已返回完整 vod_play_url。
     },
     ruyi: {
         api: 'https://cj.rycjapi.com/api.php/provide/vod',
