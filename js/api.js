@@ -7,26 +7,51 @@ function isDirectM3u8(url) {
 }
 
 // 解析 vod_play_url 为播放地址列表。
-// 按 $$$ 分成多个播放源、按 # 分成集、按 $ 分成「集名$地址」。
-// 同一集（集名相同）在不同源里可能同时有 share 页与 m3u8 直链，
-// 此时优先选 m3u8 直链；某集只有 share 页时才保留 share 页，
-// 避免把 share HTML 页统一当 m3u8 交给 hls.js 导致播放失败。
+//
+// 旧行为（保持不变）：只取 split('$$$')[0] 的集，按 # 拆、取 $ 后 URL。
+// 新行为（仅在「跨源 share 页与 m3u8 直链混排」时生效）：
+//   dyttzy/ruyi 等源的 vod_play_url 常分成两个 $$$ 源——
+//   源0=share HTML 页、源1=同集名的真 m3u8 直链。此时按集名聚合两源候选，
+//   每集优先选 m3u8 直链，某集只有 share 页时才保留 share 兜底。
+//
+// 收紧条件避免误伤：
+//   - 单源（无 $$$）时完全走旧逻辑，保留源内同集多 CDN 线路（如 zy360 三体的
+//     vod1/vod2 双线路，两条都是有效 m3u8，去重会丢失线路冗余）；
+//   - 多源但所有地址都是 m3u8（无 share 页）时也走旧逻辑，保留原顺序与集数。
 function parseVodPlayUrl(vodPlayUrl) {
     if (!vodPlayUrl) return [];
-    // 按集名聚合：key=集名，value=候选地址数组（保持源内顺序）
+
+    const toEpisodes = (source) => source.split('#')
+        .map(ep => {
+            const parts = ep.split('$');
+            return { name: (parts[0] || '').trim(), url: parts.length > 1 ? parts[1] : '' };
+        })
+        .filter(e => e.url && (e.url.startsWith('http://') || e.url.startsWith('https://')));
+
+    const sources = vodPlayUrl.split('$$$');
+
+    // 判断是否为「跨源 share 与 m3u8 混排」：至少 2 个源，
+    // 且全部候选地址里同时存在 share 页（非 m3u8）与 m3u8 直链。
+    const all = sources.flatMap(toEpisodes);
+    const hasShare = all.some(e => !isDirectM3u8(e.url));
+    const hasM3u8 = all.some(e => isDirectM3u8(e.url));
+    const mixed = sources.length >= 2 && hasShare && hasM3u8;
+
+    if (!mixed) {
+        // 旧逻辑：只取第一个源，保持原有集数与顺序
+        return toEpisodes(sources[0]).map(e => e.url);
+    }
+
+    // 混排场景：按集名聚合各源候选，每集优先选 m3u8 直链
     const byName = new Map();
     const nameOrder = [];
-    for (const source of vodPlayUrl.split('$$$')) {
-        for (const ep of source.split('#')) {
-            const parts = ep.split('$');
-            const name = (parts[0] || '').trim();
-            const url = parts.length > 1 ? parts[1] : '';
-            if (!url || !(url.startsWith('http://') || url.startsWith('https://'))) continue;
-            if (!byName.has(name)) {
-                byName.set(name, []);
-                nameOrder.push(name);
+    for (const source of sources) {
+        for (const ep of toEpisodes(source)) {
+            if (!byName.has(ep.name)) {
+                byName.set(ep.name, []);
+                nameOrder.push(ep.name);
             }
-            byName.get(name).push(url);
+            byName.get(ep.name).push(ep.url);
         }
     }
     return nameOrder.map(name => {

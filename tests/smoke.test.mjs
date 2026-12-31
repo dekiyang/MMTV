@@ -1035,7 +1035,7 @@ test('P5：isDirectM3u8 区分真 m3u8 直链与 share HTML 页', () => {
     assert.equal(isDirectM3u8(''), false);
 });
 
-test('P5：流浪地球2(40510) 同集同时有 share 与 m3u8 时选 m3u8 直链', () => {
+test('P5：流浪地球2(40510) 跨源 share 与 m3u8 混排时选 m3u8 直链', () => {
     const { parseVodPlayUrl } = loadApiSandbox();
     // 线上真实返回（/tmp/live_40510.json）：源0=share 页，源1=m3u8 直链
     const vodPlayUrl = 'HD国语$https://vip.dytt-live.com/share/926c11cc055de9b8d697b6a587d40c4d$$$HD国语$https://vip.dytt-live.com/20250505/5821_926c11cc/index.m3u8';
@@ -1051,25 +1051,44 @@ test('P5：让子弹飞(68154) 同样优先选源1的 m3u8 直链', () => {
     assert.equal(eps[0], 'https://svip.dyttai.com/20251019/8594_2bba9f41/index.m3u8');
 });
 
-test('P5：某集只有 share 页无 m3u8 时行为不变（保留 share 兜底）', () => {
-    const { parseVodPlayUrl, isDirectM3u8 } = loadApiSandbox();
-    // 模拟「源1也是 share 页」的退化场景：没有 m3u8 可选
-    const vodPlayUrl = 'HD国语$https://svip.dyttai.com/share/aaa$$$HD国语$https://svip.dyttai.com/share/bbb';
+test('P5：单源内同集多 CDN 线路保持原样（zy360 三体 vod1/vod2 不被去重）', () => {
+    const { parseVodPlayUrl } = loadApiSandbox();
+    // 线上真实结构：单源，53 集，其中 14 个集名重复（vod1/vod2 双线路）
+    // 用前 6 集模拟：彩蛋1, 彩蛋10, 彩蛋2, 彩蛋3, 彩蛋4, 彩蛋4（两条线路）
+    const vodPlayUrl = [
+        '彩蛋1$https://vod2.maowushi.com/20241029/DKXISf8L/index.m3u8',
+        '彩蛋10$https://vod2.maowushi.com/20241029/qU6QrC3G/index.m3u8',
+        '彩蛋2$https://vod2.maowushi.com/20241029/Hh4RXZER/index.m3u8',
+        '彩蛋3$https://vod2.maowushi.com/20241029/VYogGjdy/index.m3u8',
+        '彩蛋4$https://vod1.maowushi.com/20250202/DX6QStlR/index.m3u8',
+        '彩蛋4$https://vod2.maowushi.com/20241029/lfh341W3/index.m3u8',
+    ].join('#');
     const eps = parseVodPlayUrl(vodPlayUrl);
-    assert.equal(eps.length, 1, '同集名去重后只剩一条');
-    assert.equal(eps[0], 'https://svip.dyttai.com/share/aaa', '无 m3u8 时保留第一条 share 页兜底');
-    assert.equal(isDirectM3u8(eps[0]), false);
+    assert.equal(eps.length, 6, '单源不去重，保留全部 6 条（含同集双线路）');
+    assert.equal(eps[4], 'https://vod1.maowushi.com/20250202/DX6QStlR/index.m3u8');
+    assert.equal(eps[5], 'https://vod2.maowushi.com/20241029/lfh341W3/index.m3u8');
 });
 
-test('P5：多集按集名聚合，每集独立选最优地址', () => {
+test('P5：多源但全是 m3u8（无 share 页）时走旧逻辑取第一个源', () => {
     const { parseVodPlayUrl } = loadApiSandbox();
-    // 三体 2022 真实结构：两个源都 15 集，集名相同
+    // 模拟两个源都是纯 m3u8（如某站多 CDN 线路）
+    const vodPlayUrl = '第1集$https://cdn1.example.com/a.m3u8#第2集$https://cdn1.example.com/b.m3u8$$$第1集$https://cdn2.example.com/c.m3u8#第2集$https://cdn2.example.com/d.m3u8';
+    const eps = parseVodPlayUrl(vodPlayUrl);
+    assert.equal(eps.length, 2);
+    assert.equal(eps[0], 'https://cdn1.example.com/a.m3u8', '无 share 页时保持旧逻辑：取源0');
+    assert.equal(eps[1], 'https://cdn1.example.com/b.m3u8');
+});
+
+test('P5：混排时某集只有 share 页无 m3u8 则保留 share 兜底', () => {
+    const { parseVodPlayUrl, isDirectM3u8 } = loadApiSandbox();
+    // 源0：第1集=share, 第2集=share；源1：第1集=m3u8, 第2集=share
     const vodPlayUrl = [
-        '第1集$https://vip.dytt-cine.com/share/aaa#第2集$https://vip.dytt-cine.com/share/bbb',
-        '第1集$https://vip.dytt-cine.com/20240101/1_aaa/index.m3u8#第2集$https://vip.dytt-cine.com/share/bbb2',
+        '第1集$https://host.com/share/aaa#第2集$https://host.com/share/bbb',
+        '第1集$https://host.com/20240101/1_aaa/index.m3u8#第2集$https://host.com/share/bbb2',
     ].join('$$$');
     const eps = parseVodPlayUrl(vodPlayUrl);
     assert.equal(eps.length, 2);
-    assert.equal(eps[0], 'https://vip.dytt-cine.com/20240101/1_aaa/index.m3u8', '第1集选 m3u8');
-    assert.equal(eps[1], 'https://vip.dytt-cine.com/share/bbb', '第2集无 m3u8，保留源0 先出现的 share');
+    assert.equal(eps[0], 'https://host.com/20240101/1_aaa/index.m3u8', '第1集选 m3u8');
+    assert.equal(eps[1], 'https://host.com/share/bbb', '第2集无 m3u8，保留 share 兜底');
+    assert.equal(isDirectM3u8(eps[1]), false);
 });
