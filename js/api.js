@@ -1,3 +1,40 @@
+// 判断一条播放地址是否为可直接喂给 hls.js 的 m3u8 直链。
+// 采集站常同时给两种地址：
+//   1) share HTML 页（如 https://host/share/<hash>）——打开后是网页，不是 playlist，hls.js 拉取必然失败
+//   2) 真 m3u8 直链（如 https://host/20250505/5821_<hash>/index.m3u8）
+function isDirectM3u8(url) {
+    return typeof url === 'string' && /^https?:\/\/.+\.m3u8(\?.*)?$/.test(url);
+}
+
+// 解析 vod_play_url 为播放地址列表。
+// 按 $$$ 分成多个播放源、按 # 分成集、按 $ 分成「集名$地址」。
+// 同一集（集名相同）在不同源里可能同时有 share 页与 m3u8 直链，
+// 此时优先选 m3u8 直链；某集只有 share 页时才保留 share 页，
+// 避免把 share HTML 页统一当 m3u8 交给 hls.js 导致播放失败。
+function parseVodPlayUrl(vodPlayUrl) {
+    if (!vodPlayUrl) return [];
+    // 按集名聚合：key=集名，value=候选地址数组（保持源内顺序）
+    const byName = new Map();
+    const nameOrder = [];
+    for (const source of vodPlayUrl.split('$$$')) {
+        for (const ep of source.split('#')) {
+            const parts = ep.split('$');
+            const name = (parts[0] || '').trim();
+            const url = parts.length > 1 ? parts[1] : '';
+            if (!url || !(url.startsWith('http://') || url.startsWith('https://'))) continue;
+            if (!byName.has(name)) {
+                byName.set(name, []);
+                nameOrder.push(name);
+            }
+            byName.get(name).push(url);
+        }
+    }
+    return nameOrder.map(name => {
+        const urls = byName.get(name);
+        return urls.find(isDirectM3u8) || urls[0];
+    });
+}
+
 // 改进的API请求处理函数
 async function handleApiRequest(url) {
     const customApi = url.searchParams.get('customApi') || '';
@@ -147,23 +184,9 @@ async function handleApiRequest(url) {
                 
                 // 提取播放地址
                 let episodes = [];
-                
+
                 if (videoDetail.vod_play_url) {
-                    // 分割不同播放源
-                    const playSources = videoDetail.vod_play_url.split('$$$');
-                    
-                    // 提取第一个播放源的集数（通常为主要源）
-                    if (playSources.length > 0) {
-                        const mainSource = playSources[0];
-                        const episodeList = mainSource.split('#');
-                        
-                        // 从每个集数中提取URL
-                        episodes = episodeList.map(ep => {
-                            const parts = ep.split('$');
-                            // 返回URL部分(通常是第二部分，如果有的话)
-                            return parts.length > 1 ? parts[1] : '';
-                        }).filter(url => url && (url.startsWith('http://') || url.startsWith('https://')));
-                    }
+                    episodes = parseVodPlayUrl(videoDetail.vod_play_url);
                 }
                 
                 // 如果没有找到播放地址，尝试使用正则表达式查找m3u8链接

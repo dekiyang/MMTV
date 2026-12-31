@@ -1003,3 +1003,73 @@ test('P4：renderNoEpisodesContent 无合并源时保持原有空态提示', asy
     assert.match(html, /该视频可能暂时无法播放/);
     assert.doesNotMatch(html, /切换来源/);
 });
+
+// ==================== P5：vod_play_url 解析优先选 m3u8 直链 ====================
+
+function loadApiSandbox() {
+    const code = fs.readFileSync(path.join(ROOT, 'js/api.js'), 'utf8');
+    const sandbox = {
+        console,
+        URL,
+        Response,
+        setTimeout,
+        clearTimeout,
+        window: {
+            location: { origin: 'http://libretv.local' },
+            fetch: async () => ({ ok: true, json: async () => ({}) }),
+            isPasswordProtected: () => false,
+            isPasswordVerified: () => true,
+        },
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    vm.runInContext(code, sandbox, { filename: 'js/api.js' });
+    return sandbox;
+}
+
+test('P5：isDirectM3u8 区分真 m3u8 直链与 share HTML 页', () => {
+    const { isDirectM3u8 } = loadApiSandbox();
+    assert.equal(isDirectM3u8('https://vip.dytt-live.com/20250505/5821_926c11cc/index.m3u8'), true);
+    assert.equal(isDirectM3u8('https://example.com/playlist.m3u8?token=x'), true, '带查询串的 m3u8 也算直链');
+    assert.equal(isDirectM3u8('https://vip.dytt-live.com/share/926c11cc055de9b8d697b6a587d40c4d'), false, 'share 页不是 m3u8');
+    assert.equal(isDirectM3u8(''), false);
+});
+
+test('P5：流浪地球2(40510) 同集同时有 share 与 m3u8 时选 m3u8 直链', () => {
+    const { parseVodPlayUrl } = loadApiSandbox();
+    // 线上真实返回（/tmp/live_40510.json）：源0=share 页，源1=m3u8 直链
+    const vodPlayUrl = 'HD国语$https://vip.dytt-live.com/share/926c11cc055de9b8d697b6a587d40c4d$$$HD国语$https://vip.dytt-live.com/20250505/5821_926c11cc/index.m3u8';
+    const eps = parseVodPlayUrl(vodPlayUrl);
+    assert.equal(eps.length, 1);
+    assert.equal(eps[0], 'https://vip.dytt-live.com/20250505/5821_926c11cc/index.m3u8', '应选择 m3u8 直链而非 share 页');
+});
+
+test('P5：让子弹飞(68154) 同样优先选源1的 m3u8 直链', () => {
+    const { parseVodPlayUrl } = loadApiSandbox();
+    const vodPlayUrl = 'HD国语$https://svip.dyttai.com/share/2bba9f4124283edd644799e0cecd45ca$$$HD国语$https://svip.dyttai.com/20251019/8594_2bba9f41/index.m3u8';
+    const eps = parseVodPlayUrl(vodPlayUrl);
+    assert.equal(eps[0], 'https://svip.dyttai.com/20251019/8594_2bba9f41/index.m3u8');
+});
+
+test('P5：某集只有 share 页无 m3u8 时行为不变（保留 share 兜底）', () => {
+    const { parseVodPlayUrl, isDirectM3u8 } = loadApiSandbox();
+    // 模拟「源1也是 share 页」的退化场景：没有 m3u8 可选
+    const vodPlayUrl = 'HD国语$https://svip.dyttai.com/share/aaa$$$HD国语$https://svip.dyttai.com/share/bbb';
+    const eps = parseVodPlayUrl(vodPlayUrl);
+    assert.equal(eps.length, 1, '同集名去重后只剩一条');
+    assert.equal(eps[0], 'https://svip.dyttai.com/share/aaa', '无 m3u8 时保留第一条 share 页兜底');
+    assert.equal(isDirectM3u8(eps[0]), false);
+});
+
+test('P5：多集按集名聚合，每集独立选最优地址', () => {
+    const { parseVodPlayUrl } = loadApiSandbox();
+    // 三体 2022 真实结构：两个源都 15 集，集名相同
+    const vodPlayUrl = [
+        '第1集$https://vip.dytt-cine.com/share/aaa#第2集$https://vip.dytt-cine.com/share/bbb',
+        '第1集$https://vip.dytt-cine.com/20240101/1_aaa/index.m3u8#第2集$https://vip.dytt-cine.com/share/bbb2',
+    ].join('$$$');
+    const eps = parseVodPlayUrl(vodPlayUrl);
+    assert.equal(eps.length, 2);
+    assert.equal(eps[0], 'https://vip.dytt-cine.com/20240101/1_aaa/index.m3u8', '第1集选 m3u8');
+    assert.equal(eps[1], 'https://vip.dytt-cine.com/share/bbb', '第2集无 m3u8，保留源0 先出现的 share');
+});
