@@ -73,6 +73,10 @@ function filterResultsBySource(results, sourceKey) {
     });
 }
 
+// 单源独立搜索超时（毫秒）。单源慢/超时只影响该源自身，不拖垮整批；
+// 调用方（app.js search）用 Promise.allSettled 聚合，失败源在结果区轻量标注。
+const SEARCH_SOURCE_TIMEOUT_MS = 10000;
+
 async function searchByAPIAndKeyWord(apiId, query) {
     try {
         let apiUrl, apiName, apiBaseUrl;
@@ -94,9 +98,9 @@ async function searchByAPIAndKeyWord(apiId, query) {
             apiName = API_SITES[apiId].name;
         }
         
-        // 添加超时处理
+        // 添加超时处理（单源独立，10s）
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 15000);
+        const timeoutId = setTimeout(() => controller.abort(), SEARCH_SOURCE_TIMEOUT_MS);
         
         // 添加鉴权参数到代理URL
         const proxiedUrl = await window.ProxyAuth?.addAuthToProxyUrl ? 
@@ -157,7 +161,7 @@ async function searchByAPIAndKeyWord(apiId, query) {
 
             try {
                 const pageController = new AbortController();
-                const pageTimeoutId = setTimeout(() => pageController.abort(), 15000);
+                const pageTimeoutId = setTimeout(() => pageController.abort(), SEARCH_SOURCE_TIMEOUT_MS);
 
                 // 添加鉴权参数到代理URL
                 const proxiedPageUrl = window.ProxyAuth?.addAuthToProxyUrl ?
@@ -195,7 +199,9 @@ async function searchByAPIAndKeyWord(apiId, query) {
         
         return results;
     } catch (error) {
+        // 单源失败/超时统一兜底，返回带 __sourceFailed 标记的占位数组。
+        // 调用方据此区分「失败/超时」与「真无结果」，对失败源轻量标注，不影响其它源聚合。
         console.warn(`API ${apiId} 搜索失败:`, error);
-        return [];
+        return Object.assign([], { __sourceFailed: true });
     }
 }
