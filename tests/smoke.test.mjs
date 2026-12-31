@@ -958,6 +958,42 @@ test('P4：findMergedSourceItem 按当前 sourceCode 返回该源自己的 vod_i
     assert.equal(dyttzy.sourceId, '12345', '切换到 dyttzy 时应使用 dyttzy 自己的 vod_id');
 });
 
+test('P6：同源多条不同片不合并，各自成独立卡（流浪地球2 vs 再次冒险）', () => {
+    const ctx = loadAppHelpers();
+    // 线上真实场景：dyttzy 搜「流浪地球2」返回两条——
+    // 40510 正片（2023）与 31431 再次冒险（2024），getMainTitle 使两者 dedup key 相同
+    const merged = ctx.mergeDuplicateTitles([
+        { vod_name: '流浪地球2', source_code: 'dyttzy', source_name: '电影天堂资源', vod_id: '40510' },
+        { vod_name: '流浪地球2：再次冒险', source_code: 'dyttzy', source_name: '电影天堂资源', vod_id: '31431' },
+    ]);
+    assert.equal(merged.length, 2, '同源不同片应分成两张独立卡');
+    const ids = merged.map(c => String(c.vod_id)).sort();
+    assert.equal(ids[0], '31431');
+    assert.equal(ids[1], '40510', '两部片的 id 都要保留');
+    // 每张卡都是单源，不应带 source_vod_ids
+    assert.ok(!merged[0].source_vod_ids && !merged[1].source_vod_ids);
+});
+
+test('P6：跨源同名片 + 同源另一条时，主卡用每源第一条、同源额外片独立成卡', () => {
+    const ctx = loadAppHelpers();
+    const merged = ctx.mergeDuplicateTitles([
+        { vod_name: '流浪地球2', source_code: 'dyttzy', source_name: '电影天堂资源', vod_id: '40510' },
+        { vod_name: '流浪地球2：再次冒险', source_code: 'dyttzy', source_name: '电影天堂资源', vod_id: '31431' },
+        { vod_name: '流浪地球2', source_code: 'zy360', source_name: '360资源', vod_id: '71142' },
+    ]);
+    assert.equal(merged.length, 2, '一张跨源合并卡 + 一张再次冒险独立卡');
+    // 跨源合并卡：dyttzy 取 40510（第一条）、zy360 取 71142
+    const cross = merged.find(c => c.source_codes && c.source_codes.length > 1);
+    assert.ok(cross, '应存在跨源合并卡');
+    assert.equal(cross.vod_id, '40510', 'base 保留第一条（与搜索词最匹配）');
+    assert.equal(cross.source_vod_ids.dyttzy, '40510');
+    assert.equal(cross.source_vod_ids.zy360, '71142');
+    // 再次冒险独立卡
+    const extra = merged.find(c => c.vod_id === '31431');
+    assert.ok(extra, '再次冒险应独立成卡保留');
+    assert.equal(extra.vod_name, '流浪地球2：再次冒险');
+});
+
 test('P4：renderNoEpisodesContent 在有可用合并源时输出一键切换按钮', async () => {
     const ctx = loadAppHelpers();
     // 模拟 fetch：对 zy360 返回有播放地址，对 dyttzy 返回空
